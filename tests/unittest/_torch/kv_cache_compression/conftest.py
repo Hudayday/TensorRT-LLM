@@ -376,7 +376,7 @@ def make_eviction_request(
     draft_cache=None,
 ):
     """One due request shaped exactly like ``_evict_due_requests`` builds."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import _EvictionRequest
+    from tensorrt_llm._torch.kv_cache_compression.eviction import _EvictionRequest
 
     if request is None:
         request = SimpleNamespace(
@@ -520,7 +520,7 @@ def make_cute_buffers(
         tokens_per_block=tokens_per_block,
         max_blocks_per_seq=source_blocks,
         host_kv_cache_block_offsets=torch.empty(1, 1, 2, source_blocks, dtype=torch.int32),
-        mapping=SimpleNamespace(tp_size=1, tp_rank=0, enable_attention_dp=False),
+        mapping=SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True),
         uses_device_page_table=False,
     )
     manager.draft_kv_cache_manager = None

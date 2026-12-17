@@ -240,9 +240,7 @@ def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
 
 # Not cpu_only: reads the page-table snapshot back from a device tensor.
 def test_block_offset_snapshot_width_is_aligned_and_capped():
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-        _allocate_block_offset_snapshot,
-    )
+    from tensorrt_llm._torch.kv_cache_compression.eviction import _allocate_block_offset_snapshot
 
     anchor_pool = torch.empty(1, 2, 1, 32, 4)
     manager = SimpleNamespace(
