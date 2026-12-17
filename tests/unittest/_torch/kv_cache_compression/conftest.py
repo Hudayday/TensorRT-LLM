@@ -13,6 +13,8 @@ from unittest import mock
 
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
+
 
 def encode_block_offsets(page_ids: torch.Tensor) -> torch.Tensor:
     """Native V2 [pool, request, K/V, block] layout: K = 2*page, V = K+1."""
@@ -264,6 +266,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     fake_v2 = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    fake_v2._stream = SimpleNamespace(device=torch.device("cpu"))
     fake_v2.kv_connector_manager = None
     fake_v2.is_estimating_kv_cache = False
     fake_v2.enable_block_reuse = enable_block_reuse
@@ -528,6 +531,7 @@ def make_cute_buffers(
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
     manager._request_capacity = max_requests
+    manager.round_buffers = CompressionBuffers(max_requests, layer_pools[0].device)
     manager._selection_width_capacity = decode_width
     manager._batch_workspace_attempts = 0
     manager._batch_workspace_ooms = 0

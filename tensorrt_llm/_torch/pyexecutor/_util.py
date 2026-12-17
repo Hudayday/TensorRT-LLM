@@ -6285,6 +6285,18 @@ def create_py_executor_resources(
             resources[ResourceManagerType.KV_CACHE_MANAGER],
             resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
         )
+    if isinstance(compression_manager, KVCacheCompressionManager):
+        if compression_manager.sparse_selection_spec is not None:
+            compression_manager.sparse_selection_spec.availability()
+        if compression_manager.query_window_spec is not None:
+            from ..kv_cache_compression.inputs import QueryWindows
+
+            compression_manager.query_windows = QueryWindows.bind(
+                compression_manager.query_window_spec,
+                model_engine,
+                capacity=max_num_sequences,
+                block_reuse=kv_cache_manager.enable_block_reuse,
+                is_disagg=is_disagg)
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the

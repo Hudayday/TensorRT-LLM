@@ -464,21 +464,19 @@ class TriAttentionCompressionManager(KVCacheCompressionManager):
             return None
         if request_count > self._request_capacity:
             raise ValueError("TriAttention eviction cohort exceeds batch capacity")
-        device = self._score_scratch.device
-        elements = self._score_scratch.numel() * request_count
         # Let the caching allocator reuse reserved blocks and retry allocation.
         # Driver free memory excludes those blocks and cannot predict whether
         # this optional allocation fits. Only allocation OOM is recoverable;
         # no scoring or KV mutation has started here.
         self._batch_workspace_attempts += 1
         try:
-            return torch.empty(elements, dtype=torch.float32, device=device)
+            return self.round_buffers.batch_workspace(self._score_scratch, request_count)
         except torch.OutOfMemoryError:
             self._batch_workspace_ooms += 1
             logger.warning_once(
                 "TriAttention batch score workspace allocation failed; using serial "
                 f"eviction for {request_count} requests "
-                f"(required bytes: {elements * self._score_scratch.element_size()})",
+                f"(required bytes: {self._score_scratch.nbytes * request_count})",
                 key="triattention_batch_workspace_oom",
             )
             return None
@@ -854,10 +852,8 @@ class TriAttentionCompressionManager(KVCacheCompressionManager):
         self._swa_rebase_delta = (
             self.budget - self._swa_window if self._swa_window is not None else 0
         )
-        self._mean_cos = torch.empty(
-            (request_capacity, num_freqs), dtype=torch.float32, device=device
-        )
-        self._mean_sin = torch.empty_like(self._mean_cos)
+        self._mean_cos = self.round_buffers.allocate(num_freqs, dtype=torch.float32)
+        self._mean_sin = self.round_buffers.allocate(num_freqs, dtype=torch.float32)
 
     def _allocate_selection_buffers(self, device: torch.device, *, tp_size: int) -> None:
         """Allocate fixed manager-lifetime TopK inputs and outputs."""
@@ -888,26 +884,12 @@ class TriAttentionCompressionManager(KVCacheCompressionManager):
             (request_capacity,), selection_width, dtype=torch.int32, device=device
         )
         if union:
-            self._selection_scores_rows = torch.empty(
-                (request_capacity, selection_width),
-                dtype=torch.float32,
-                device=device,
-            )
             self._selection_row_lengths = self._decode_lengths_device
         else:
-            score_shape = (
-                request_capacity,
-                self._num_layers,
-                self._num_q_heads,
-                1,
+            self._row_mean = self.round_buffers.allocate(
+                self._num_layers, self._num_q_heads, 1, dtype=torch.float32
             )
-            self._row_mean = torch.empty(score_shape, dtype=torch.float32, device=device)
             self._row_inv_std = torch.empty_like(self._row_mean)
-            self._selection_scores_rows = torch.empty(
-                (selection_rows, selection_width),
-                dtype=torch.float32,
-                device=device,
-            )
             self._selection_row_lengths = torch.full(
                 (selection_rows,),
                 selection_width,
@@ -915,6 +897,9 @@ class TriAttentionCompressionManager(KVCacheCompressionManager):
                 device=device,
             )
 
+        self._selection_scores_rows = self.round_buffers.allocate(
+            selection_width, dtype=torch.float32, rows_per_request=self._selection_rows_per_request
+        )
         self._provisional_rows = torch.zeros(
             (selection_rows, self.budget), dtype=torch.int32, device=device
         )

@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -50,6 +51,7 @@ def _make_selection_buffers(
     tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     tri.eviction_mode = eviction_mode
     tri._request_capacity = max_requests
+    tri.round_buffers = CompressionBuffers(max_requests, device)
     tri._selection_width_capacity = width
     tri.budget = keep_count
     tri._num_layers = num_layers

@@ -8,6 +8,7 @@ from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
@@ -103,6 +104,8 @@ def _v2_manager(*, is_draft: bool):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     manager = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    manager.max_batch_size = 1
+    manager._stream = SimpleNamespace(device=torch.device("cpu"))
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
     manager.kv_cache_type = CacheType.SELF

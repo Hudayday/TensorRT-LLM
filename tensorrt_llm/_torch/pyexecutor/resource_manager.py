@@ -51,6 +51,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 from ..._utils import binding_to_torch_dtype, mpi_rank, nvtx_range
 from ...logger import logger
 from ...mapping import Mapping
+from ..kv_cache_compression.buffers import CompressionBuffers
 from .config_utils import (kv_cache_head_widths, kv_cache_tp_size,
                            uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
@@ -73,6 +74,8 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.interface import \
         AttentionMetadata
+    from tensorrt_llm._torch.kv_cache_compression.inputs import (
+        QueryWindows, QueryWindowSpec, SparseSelectionSpec)
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
@@ -3083,6 +3086,9 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    query_window_spec: Optional["QueryWindowSpec"] = None
+    sparse_selection_spec: Optional["SparseSelectionSpec"] = None
+    query_windows: Optional["QueryWindows"] = None
     #: Version of the page format this method's cold-page codec writes. A
     #: method that provides a codec sets it, and raises it whenever the same
     #: settings start producing different bytes, so a store shared across
@@ -3116,6 +3122,8 @@ class KVCacheCompressionManager(BaseResourceManager):
                 "draft KV-cache compression requires KVCacheManagerV2")
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
+        self.round_buffers = CompressionBuffers(kv_cache_manager.max_batch_size,
+                                                kv_cache_manager._stream.device)
         kv_cache_manager.kv_compression_manages_history = (
             self.config.changes_physical_kv_length)
         if draft_kv_cache_manager is not None:
@@ -3272,6 +3280,8 @@ class KVCacheCompressionManager(BaseResourceManager):
         """
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
+                if self.query_windows is not None and not req.is_dummy:
+                    self.query_windows.start(req)
                 self.on_request_init(req)
         self.on_generation_step_begin(scheduled_batch)
 
@@ -3300,7 +3310,11 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
-        self.on_request_finish(request)
+        try:
+            self.on_request_finish(request)
+        finally:
+            if self.query_windows is not None and not request.is_dummy:
+                self.query_windows.release(request)
 
 
 class ResourceManager:

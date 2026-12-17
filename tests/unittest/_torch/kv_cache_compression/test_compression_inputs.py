@@ -1,0 +1,257 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Decoder query capture and compression buffer lifetimes."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+from _torch.pyexecutor.engine.runners.decoder.test_inputs import input_preparer_and_kv_cache
+from _torch.pyexecutor.engine_test_utils import _create_request_with_tokens
+
+from tensorrt_llm._torch.attention.attention import Attention
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
+from tensorrt_llm._torch.kv_cache_compression.inputs import (
+    QueryWindows,
+    QueryWindowSpec,
+    SparseSelectionSpec,
+)
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheCompressionManager,
+    ResourceManager,
+    ResourceManagerType,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+
+from .conftest import make_request
+
+
+def _request(slot: int, end: int, start: int, count: int) -> SimpleNamespace:
+    return make_request(
+        slot,
+        py_seq_slot=slot,
+        py_prompt_len=end,
+        prompt_len=end,
+        context_current_position=start,
+        context_chunk_size=count,
+        is_first_context_chunk=start == 0,
+    )
+
+
+def _windows(width: int, *, required: bool = True, device: str = "cpu") -> QueryWindows:
+    return QueryWindows(
+        QueryWindowSpec((1, 3), width, required=required),
+        CompressionBuffers(2, torch.device(device)),
+        {1: (2, 3, torch.float32), 3: (1, 4, torch.float32)},
+    )
+
+
+@pytest.mark.cpu_only
+def test_cross_chunk_query_uses_packed_rows_and_only_query_columns() -> None:
+    windows = _windows(64)
+    first = _request(0, 1000, 768, 192)
+    second = _request(1, 2, 0, 2)
+    windows.start(first)
+    windows.start(second)
+    dummy = _request(9, 1, 0, 1)
+    dummy.is_dummy = True
+    # Packed rows end in a generation token and padding. Neither belongs to the window.
+    query = torch.arange(197 * 12, dtype=torch.float32).reshape(-1, 12)
+    plan = windows.plan([second, dummy, first], [1, 9, 0, 7], [2, 1, 192, 1])
+    assert plan is not None
+    with patch.object(device_copy, "copy", wraps=device_copy.copy) as copy:
+        plan.record(0, query, has_positions=False)
+        copy.assert_not_called()
+        plan.record(1, query, has_positions=True)
+        assert [call.args[1].shape for call in copy.call_args_list] == [(2, 6), (24, 6)]
+    with windows.query_window(second, 1) as rows:
+        assert torch.equal(rows.flatten(1), query[:2, :6])
+    for _ in range(2):
+        plan.record(1, query, has_positions=True)
+    with pytest.raises(RuntimeError, match="Incomplete"), windows.query_window(first, 1):
+        pytest.fail("Duplicate rows cannot fill a missing chunk")
+    first.context_current_position, first.context_chunk_size = 960, 40
+    last = windows.plan([first], [0], [40])
+    tail = torch.arange(40 * 6, dtype=torch.float32).reshape(-1, 6)
+    last.record(1, tail, has_positions=True)
+    with windows.query_window(first, 1) as rows:
+        assert rows.shape == (64, 2, 3)
+        assert torch.equal(rows.flatten(1), torch.cat([query[171:195, :6], tail]))
+    with pytest.raises(RuntimeError, match="Incomplete"), windows.query_window(first, 3):
+        pytest.fail("Each layer needs its own coverage")
+
+
+@pytest.mark.cpu_only
+def test_one_row_replay_and_cancellation_invalidate_old_plans() -> None:
+    manager = KVCacheCompressionManager(config=SimpleNamespace())
+    windows = manager.query_windows = _windows(1, required=False)
+    first = _request(0, 5, 0, 4)
+    batch = SimpleNamespace(context_requests=[first])
+    manager.prepare_resources(batch)
+    assert windows.plan([first], [0], [4]) is None
+    first.context_current_position, first.context_chunk_size = 4, 1
+    plan = windows.plan([first], [0], [1])
+    query = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    plan.record(3, query, has_positions=True)
+    with windows.query_window(first, 3) as rows:
+        address = rows.data_ptr()
+        assert torch.equal(rows.flatten(1), query)
+        with pytest.raises(RuntimeError, match="already in use"):
+            plan.record(3, query, has_positions=True)
+    first.prompt_len = 6
+    first.context_current_position, first.context_chunk_size = 0, 5
+    manager.prepare_resources(batch)
+    assert windows.plan([first], [0], [5]) is None
+    with windows.query_window(first, 3) as rows:
+        assert rows is None
+    with pytest.raises(RuntimeError, match="Stale"):
+        plan.record(3, query, has_positions=True)
+    manager.free_resources(first)
+    second = _request(0, 1, 0, 1)
+    manager.prepare_resources(SimpleNamespace(context_requests=[second]))
+    with pytest.raises(RuntimeError, match="does not belong"), windows.query_window(first, 3):
+        pytest.fail("A recycled slot cannot serve its old owner")
+    new_plan = windows.plan([second], [0], [1])
+    new_plan.record(3, query + 1, has_positions=True)
+    with windows.query_window(second, 3) as rows:
+        assert rows.data_ptr() == address
+        assert torch.equal(rows.flatten(1), query + 1)
+
+
+@pytest.mark.cpu_only
+def test_bad_rows_and_unrotated_queries_are_rejected() -> None:
+    windows = _windows(1)
+    request = _request(0, 1, 0, 1)
+    windows.start(request)
+    with pytest.raises(ValueError, match="packed"):
+        windows.plan([request], [10], [1])
+    plan = windows.plan([request], [0], [1])
+    with pytest.raises(ValueError, match="post-RoPE"):
+        plan.record(3, torch.zeros(1, 4), has_positions=False)
+    request.context_chunk_size = 2
+    with pytest.raises(ValueError, match="outside"):
+        windows.plan([request], [0], [2])
+
+
+@pytest.mark.cpu_only
+def test_attention_publishes_post_rope_query_without_changing_output() -> None:
+    attention = Attention.__new__(Attention)
+    torch.nn.Module.__init__(attention)
+    attention.layer_idx = 1
+    attention.mapping = attention.mapping_o = SimpleNamespace(has_cp_helix=lambda: False)
+    attention.qkv_proj = torch.nn.Identity()
+    attention.qkv_proj.dtype = torch.float32
+    attention.attn_output_gate = attention.rope_fusion = attention.use_gqa_decode_fmha = False
+    attention.num_heads, attention.head_dim = 2, 3
+    attention.q_size, attention.kv_size = 6, 3
+    attention.rotary_emb = lambda positions, values: (values[0] + 10, values[1])
+    attention.sparse_attn_hooks = None
+    attention.support_fused_qkv = False
+    attention.forward_impl = Mock(side_effect=lambda query, *args, **kwargs: query)
+    attention.o_proj = Mock(side_effect=lambda output, **kwargs: output)
+    request = _request(0, 3, 0, 3)
+    windows = _windows(1)
+    windows.start(request)
+    metadata = SimpleNamespace(query_capture=None)
+    inputs = torch.arange(36, dtype=torch.float32).reshape(3, 12)
+    positions = torch.arange(3)
+    with patch.object(device_copy, "copy") as copy:
+        baseline = attention(positions, inputs, metadata)
+        copy.assert_not_called()
+    metadata.query_capture = windows.plan([request], [0], [3])
+    assert torch.equal(attention(positions, inputs, metadata), baseline)
+    with windows.query_window(request, 1) as rows:
+        assert torch.equal(rows.flatten(1), inputs[-1:, :6] + 10)
+
+    engine = SimpleNamespace(
+        mapping=SimpleNamespace(world_size=1),
+        model=attention,
+        spec_config=None,
+        llm_args=SimpleNamespace(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.DISABLED, torch_compile_config=None
+        ),
+    )
+    for setting in ("rope_fusion", "sparse_attn_hooks"):
+        with patch.object(attention, setting, True), pytest.raises(ValueError, match="post-RoPE"):
+            QueryWindows.bind(
+                QueryWindowSpec((1,), 1), engine, capacity=1, block_reuse=False, is_disagg=False
+            )
+    with pytest.raises(ValueError, match="block reuse"):
+        QueryWindows.bind(
+            QueryWindowSpec((1,), 1), engine, capacity=1, block_reuse=True, is_disagg=False
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("unit", ["token", "compressed_row", "block"])
+def test_sparse_selection_is_unavailable_without_a_provider(unit: str) -> None:
+    assert (
+        SparseSelectionSpec((0,), unit, "generation", required=False).availability()
+        == "unavailable"
+    )
+    with pytest.raises(ValueError, match="No sparse selection provider"):
+        SparseSelectionSpec((0,), unit, "generation").availability()
+
+
+def test_decoder_packs_slots_in_forward_order_and_clears_the_plan() -> None:
+    with input_preparer_and_kv_cache(max_batch_size=2) as (preparer, cache):
+        method = KVCacheCompressionManager(config=SimpleNamespace())
+        windows = method.query_windows = _windows(1, device="cuda")
+        resources = ResourceManager(
+            {
+                ResourceManagerType.KV_CACHE_MANAGER: cache,
+                ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: method,
+            }
+        )
+        batch = ScheduledRequests()
+        first = _create_request_with_tokens([10, 11, 12], 7)
+        second = _create_request_with_tokens([20], 8)
+        first.py_seq_slot, second.py_seq_slot = 1, 0
+        batch.context_requests_last_chunk = [first, second]
+        method.prepare_resources(batch)
+        metadata = AttentionMetadata(max_num_requests=2, max_num_tokens=8, kv_cache_manager=cache)
+        for dummy in (False, True):
+            preparer.prepare_inputs(
+                batch,
+                cache,
+                metadata,
+                resource_manager=resources,
+                enable_spec_decode=False,
+                runtime_draft_len=0,
+                is_dummy=dummy,
+            )
+            if dummy:
+                assert metadata.query_capture is None
+            else:
+                assert metadata.query_capture is not None
+                query = torch.arange(16, device="cuda", dtype=torch.float32).view(4, 4)
+                metadata.query_capture.record(3, query, has_positions=True)
+                for request, index in ((first, 2), (second, 3)):
+                    with windows.query_window(request, 3) as rows:
+                        assert torch.equal(rows.flatten(), query[index])
+
+
+def test_query_slot_orders_cross_stream_consumption_and_reuse() -> None:
+    windows = _windows(1, device="cuda")
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    copies = []
+    for value in (1, 2):
+        request = _request(0, 1, 0, 1)
+        windows.start(request)
+        capture = windows.plan([request], [0], [1])
+        with torch.cuda.stream(writer):
+            query = torch.full((1, 4), float(value), device="cuda")
+            capture.record(3, query, has_positions=True)
+        with torch.cuda.stream(reader), windows.query_window(request, 3) as rows:
+            if value == 1:
+                torch.cuda._sleep(1_000_000)
+            copies.append(rows.clone())
+        windows.release(request)
+    reader.synchronize()
+    assert torch.all(copies[0] == 1)
+    assert torch.all(copies[1] == 2)
