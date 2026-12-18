@@ -80,7 +80,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
 
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
@@ -122,6 +122,7 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    KVCC_METADATA = ("kvcc.metadata", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
@@ -990,6 +991,67 @@ def upload(
     dst = torch.empty_like(host, device=device)
     copy(site, dst, host)
     return dst
+
+
+def copy_rows(
+    site: CopySiteEnum,
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    stream: torch.cuda.Stream,
+    src_start: int = 0,
+    dst_start: int = 0,
+    count: int | None = None,
+) -> None:
+    """Copy leading columns of 2D rows on the current stream. The caller owns both lifetimes.
+
+    These copies have immediate readers. Flush earlier staged writes before issuing the DMA.
+    """
+    if dst.ndim != 2 or src.ndim != 2:
+        raise ValueError(f"Expected two matrices at {site.key}")
+    if count is None:
+        count = src.shape[0]
+    if (
+        not dst.is_contiguous()
+        or src.stride(1) != 1
+        or src.stride(0) < dst.shape[1]
+        or src.shape[1] < dst.shape[1]
+        or dst.dtype != src.dtype
+        or min(src_start, dst_start, count) < 0
+        or src_start + count > src.shape[0]
+        or dst_start + count > dst.shape[0]
+    ):
+        raise ValueError(f"Invalid row copy at {site.key}")
+    if not dst.is_cuda or stream.device != dst.device:
+        raise ValueError(f"Wrong destination device at {site.key}")
+    if site.direction is Direction.H2D and src.device.type == "cpu":
+        kind = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
+    elif site.direction is Direction.D2D and src.device == dst.device:
+        kind = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
+    else:
+        raise ValueError(f"Wrong source device at {site.key}")
+    copier = current()
+    if copier is not None:
+        copier._land_staged()
+    width = dst.shape[1] * dst.element_size()
+    pitch = src.stride(0) * src.element_size()
+    dst_ptr = dst.data_ptr() + dst_start * width
+    src_ptr = src.data_ptr() + src_start * pitch
+    if pitch == width:
+        CUASSERT(cudart.cudaMemcpyAsync(dst_ptr, src_ptr, count * width, kind, stream.cuda_stream))
+        return
+    CUASSERT(
+        cudart.cudaMemcpy2DAsync(
+            dst_ptr,
+            width,
+            src_ptr,
+            pitch,
+            width,
+            count,
+            kind,
+            stream.cuda_stream,
+        )
+    )
 
 
 def snapshot_host(src: torch.Tensor) -> torch.Tensor:

@@ -376,7 +376,7 @@ def make_eviction_request(
     draft_cache=None,
 ):
     """One due request shaped exactly like ``_evict_due_requests`` builds."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import _EvictionRequest
+    from tensorrt_llm._torch.kv_cache_compression.eviction import _EvictionRequest
 
     if request is None:
         request = SimpleNamespace(
@@ -520,7 +520,7 @@ def make_cute_buffers(
         tokens_per_block=tokens_per_block,
         max_blocks_per_seq=source_blocks,
         host_kv_cache_block_offsets=torch.empty(1, 1, 2, source_blocks, dtype=torch.int32),
-        mapping=SimpleNamespace(tp_size=1, tp_rank=0, enable_attention_dp=False),
+        mapping=SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True),
         uses_device_page_table=False,
     )
     manager.draft_kv_cache_manager = None
@@ -545,19 +545,11 @@ def make_cute_buffers(
     manager._num_kv_heads = int(layer_pools[0].shape[2])
     manager._union_tp_mapping = None
     manager._swa_window = None
-    manager._allocate_metadata_buffers(
-        layer_pools[0].device,
-        num_freqs=int(q_real.shape[2]),
-    )
-    manager._allocate_selection_buffers(layer_pools[0].device, tp_size=1)
-    manager._score_scratch = None
-    manager._score_token_capacity = 0
-    manager._launch_score = None
-    manager._compaction_params = ()
-    manager._staging_reuse_event = torch.cuda.Event()
-    manager._staging_reuse_event.record(torch.cuda.current_stream(layer_pools[0].device))
-    manager._compaction_done_event = torch.cuda.Event()
-    manager._compaction_done_event.record(torch.cuda.current_stream(layer_pools[0].device))
+    device = layer_pools[0].device
+    manager._allocate_round_metadata(device)
+    manager._allocate_phase_buffers(device, int(q_real.shape[2]))
+    manager._allocate_selection_buffers(device, tp_size=1)
+    manager._bind_compaction()
     manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager
 
