@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
+    from ..kv_cache_compression.inputs import QueryWindows, QueryWindowSpec
     from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 BlocksPerWindow = Dict[int, Tuple[
@@ -165,6 +166,7 @@ class ResourceManagerType(enum.Enum):
     SEQ_SLOT_MANAGER = "SEQ_SLOT_MANAGER"
     SPEC_RESOURCE_MANAGER = "SPEC_RESOURCE_MANAGER"
     KV_CACHE_COMPRESSION_MANAGER = "KV_CACHE_COMPRESSION_MANAGER"
+    KV_CACHE_COMPRESSION_INPUTS = "KV_CACHE_COMPRESSION_INPUTS"
 
 
 def is_context_only_kv_cache(
@@ -3083,6 +3085,8 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    query_window_spec: Optional["QueryWindowSpec"] = None
+    query_windows: Optional["QueryWindows"] = None
     #: Version of the page format this method's cold-page codec writes. A
     #: method that provides a codec sets it, and raises it whenever the same
     #: settings start producing different bytes, so a store shared across

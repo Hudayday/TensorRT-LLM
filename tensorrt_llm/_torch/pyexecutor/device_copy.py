@@ -69,6 +69,7 @@ and speculative metadata that copy have no engine to ask, which is why the copie
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -80,7 +81,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
 
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
@@ -122,6 +123,7 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    KVCC_QUERY = ("kvcc.query", Direction.D2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
@@ -990,6 +992,48 @@ def upload(
     dst = torch.empty_like(host, device=device)
     copy(site, dst, host)
     return dst
+
+
+def copy_query_rows(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    stream: torch.cuda.Stream,
+    *,
+    src_start: int,
+    dst_start: int,
+    count: int,
+) -> bool:
+    """Read the Q columns before attention can reuse the projection. Skip incompatible layouts."""
+    site = CopySite.KVCC_QUERY
+    if src.ndim not in (2, 3) or src.device != dst.device or src.dtype != dst.dtype:
+        return False
+    width = math.prod(dst.shape[1:])
+    if src.stride(-1) != 1 or src.stride(0) < width or src_start + count > src.shape[0]:
+        return False
+    if src.ndim == 2 and src.shape[1] < width:
+        return False
+    if src.ndim == 3 and (src.shape[1:] != dst.shape[1:] or src.stride(1) != src.shape[2]):
+        return False
+    if not dst.is_cuda or dst.device != stream.device or not dst.is_contiguous():
+        raise ValueError(f"Invalid row destination at {site.key}")
+    if min(src_start, dst_start, count) < 0 or dst_start + count > dst.shape[0]:
+        raise ValueError(f"Invalid row range at {site.key}")
+    if (copier := current()) is not None:
+        copier._land_staged()
+    width *= dst.element_size()
+    pitch = src.stride(0) * src.element_size()
+    out = dst.data_ptr() + dst_start * width
+    start = src.data_ptr() + src_start * pitch
+    direction = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
+    if pitch == width:
+        CUASSERT(cudart.cudaMemcpyAsync(out, start, count * width, direction, stream.cuda_stream))
+    else:
+        CUASSERT(
+            cudart.cudaMemcpy2DAsync(
+                out, width, start, pitch, width, count, direction, stream.cuda_stream
+            )
+        )
+    return True
 
 
 def snapshot_host(src: torch.Tensor) -> torch.Tensor:
