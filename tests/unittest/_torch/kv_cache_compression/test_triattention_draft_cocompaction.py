@@ -39,8 +39,7 @@ def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
     tri._request_metadata_device = metadata_device
     tri._block_offsets_host = None
     tri._block_offsets_device = torch.zeros(1, dtype=torch.int32)
-    tri._draft_block_offsets_host = None
-    tri._draft_block_offsets_device = None
+    tri._draft_offsets = (None, None)
     execution_stream = mock.Mock()
     manager = SimpleNamespace(_stream=execution_stream)
     draft_manager = SimpleNamespace(
@@ -244,27 +243,18 @@ def test_block_offset_snapshot_width_is_aligned_and_capped():
         _allocate_block_offset_snapshot,
     )
 
-    anchor_pool = torch.empty(1, 2, 1, 32, 4)
+    buffers = CompressionBuffers(2, torch.device("cpu"))
     manager = SimpleNamespace(
         num_pools=1,
         tokens_per_block=32,
+        max_seq_len=128,
         max_blocks_per_seq=4,
         uses_device_page_table=False,
     )
-    host, device_table = _allocate_block_offset_snapshot(
-        manager,
-        anchor_pool,
-        request_capacity=2,
-        token_capacity=129,
-    )
+    host, device_table = _allocate_block_offset_snapshot(manager, buffers, tail=1)
     assert host.shape[-1] == 4 and device_table.shape[-1] == 4
     manager.max_blocks_per_seq = 64
-    host, device_table = _allocate_block_offset_snapshot(
-        manager,
-        anchor_pool,
-        request_capacity=2,
-        token_capacity=129,
-    )
+    host, device_table = _allocate_block_offset_snapshot(manager, buffers, tail=1)
     assert host.shape[-1] == 8 and device_table.shape[-1] == 8
 
 

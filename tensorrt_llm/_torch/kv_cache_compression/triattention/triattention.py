@@ -371,7 +371,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._allocate_round_metadata()
         self._allocate_phase_buffers(num_freqs)
         self._allocate_selection_buffers(tp_size=tp_size)
-        self._bind_compaction(anchor_pool)
+        self._bind_compaction()
         self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
 

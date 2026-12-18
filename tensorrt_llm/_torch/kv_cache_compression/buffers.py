@@ -3,8 +3,6 @@
 
 """Bounded storage for compression inputs and score workspaces."""
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -18,7 +16,6 @@ class CompressionBuffers:
         self.capacity = capacity
         self.device = device
         self._last_use: dict[torch.Tensor, torch.cuda.Event | None] = {}
-        self._in_use: set[torch.Tensor] = set()
 
     def allocate(
         self,
@@ -35,10 +32,8 @@ class CompressionBuffers:
         else:
             rows = torch.full(size, fill, dtype=dtype, device=self.device)
         if ordered:
-            event = torch.cuda.Event() if rows.is_cuda else None
-            if event is not None:
-                event.record(torch.cuda.current_stream(rows.device))
-            self._last_use[rows] = event
+            stream = torch.cuda.current_stream(rows.device) if rows.is_cuda else None
+            self._last_use[rows] = stream.record_event() if stream is not None else None
         return rows
 
     def batch_workspace(self, resident: torch.Tensor, count: int) -> torch.Tensor:
@@ -50,17 +45,17 @@ class CompressionBuffers:
     @contextmanager
     def access(self, rows: torch.Tensor) -> Iterator[torch.cuda.Stream | None]:
         """Order each allocation independently. Views expire on exit."""
-        if rows in self._in_use:
-            raise RuntimeError("Compression buffer already in use")
+        if rows not in self._last_use:
+            raise RuntimeError("Unordered compression buffer or buffer already in use")
+        stream = torch.cuda.current_stream(rows.device) if rows.is_cuda else None
         event = self._last_use[rows]
-        stream = torch.cuda.current_stream(rows.device) if event is not None else None
-        if stream is not None:
+        if event is not None:
             stream.wait_event(event)
-        self._in_use.add(rows)
+        del self._last_use[rows]
         try:
             yield stream
         finally:
-            self._in_use.remove(rows)
+            self._last_use[rows] = event
             if event is not None:
                 event.record(stream)
 

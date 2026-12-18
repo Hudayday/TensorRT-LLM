@@ -69,6 +69,7 @@ and speculative metadata that copy have no engine to ask, which is why the copie
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -994,68 +995,62 @@ def upload(
     return dst
 
 
+def can_copy_rows(dst: torch.Tensor, src: torch.Tensor) -> bool:
+    """Allow trailing columns on packed QKV. Explicit heads must match."""
+    if src.ndim not in (2, 3) or src.device != dst.device or src.dtype != dst.dtype:
+        return False
+    width = math.prod(dst.shape[1:])
+    if src.stride(-1) != 1 or src.stride(0) < width:
+        return False
+    if src.ndim == 2:
+        return src.shape[1] >= width
+    return src.shape[1:] == dst.shape[1:] and src.stride(1) == src.shape[2]
+
+
 def copy_rows(
     site: CopySiteEnum,
     dst: torch.Tensor,
     src: torch.Tensor,
-    *,
     stream: torch.cuda.Stream,
+    *,
     src_start: int = 0,
     dst_start: int = 0,
     count: int | None = None,
 ) -> None:
-    """Copy leading columns of packed or multi-head rows on the current stream. The caller owns both lifetimes.
-
-    These copies have immediate readers. Flush earlier staged writes before issuing the DMA.
-    """
-    if dst.ndim != 2 or src.ndim not in (2, 3):
-        raise ValueError(f"Expected matrix rows or token-major heads at {site.key}")
-    if src.ndim == 3 and src.stride(1) != src.shape[2]:
-        raise ValueError(f"Non-contiguous heads at {site.key}")
-    columns = src.shape[1] if src.ndim == 2 else src.shape[1] * src.shape[2]
-    if count is None:
-        count = src.shape[0]
+    """Copy leading columns immediately. The caller owns both lifetimes."""
+    if not dst.is_cuda or dst.device != stream.device or not dst.is_contiguous():
+        raise ValueError(f"Invalid row destination at {site.key}")
+    if dst.ndim not in (2, 3) or src.ndim not in (2, 3):
+        raise ValueError(f"Expected matrices or token-major heads at {site.key}")
+    kind = cudart.cudaMemcpyKind
+    if site.direction is Direction.H2D and src.device.type == "cpu":
+        if not src.is_contiguous() or src.shape != dst.shape or src.dtype != dst.dtype:
+            raise ValueError(f"Incompatible host layout at {site.key}")
+        direction = kind.cudaMemcpyHostToDevice
+    elif site.direction is Direction.D2D and can_copy_rows(dst, src):
+        direction = kind.cudaMemcpyDeviceToDevice
+    else:
+        raise ValueError(f"Incompatible row source at {site.key}")
+    count = src.shape[0] if count is None else count
     if (
-        not dst.is_contiguous()
-        or src.stride(-1) != 1
-        or src.stride(0) < dst.shape[1]
-        or columns < dst.shape[1]
-        or dst.dtype != src.dtype
-        or min(src_start, dst_start, count) < 0
+        min(src_start, dst_start, count) < 0
         or src_start + count > src.shape[0]
         or dst_start + count > dst.shape[0]
     ):
-        raise ValueError(f"Invalid row copy at {site.key}")
-    if not dst.is_cuda or stream.device != dst.device:
-        raise ValueError(f"Wrong destination device at {site.key}")
-    if site.direction is Direction.H2D and src.device.type == "cpu":
-        kind = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
-    elif site.direction is Direction.D2D and src.device == dst.device:
-        kind = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
-    else:
-        raise ValueError(f"Wrong source device at {site.key}")
-    copier = current()
-    if copier is not None:
+        raise ValueError(f"Invalid row range at {site.key}")
+    if (copier := current()) is not None:
         copier._land_staged()
-    width = dst.shape[1] * dst.element_size()
+    width = math.prod(dst.shape[1:]) * dst.element_size()
     pitch = src.stride(0) * src.element_size()
-    dst_ptr = dst.data_ptr() + dst_start * width
-    src_ptr = src.data_ptr() + src_start * pitch
+    out = dst.data_ptr() + dst_start * width
+    start = src.data_ptr() + src_start * pitch
+    handle = stream.cuda_stream
     if pitch == width:
-        CUASSERT(cudart.cudaMemcpyAsync(dst_ptr, src_ptr, count * width, kind, stream.cuda_stream))
-        return
-    CUASSERT(
-        cudart.cudaMemcpy2DAsync(
-            dst_ptr,
-            width,
-            src_ptr,
-            pitch,
-            width,
-            count,
-            kind,
-            stream.cuda_stream,
+        CUASSERT(cudart.cudaMemcpyAsync(out, start, count * width, direction, handle))
+    else:
+        CUASSERT(
+            cudart.cudaMemcpy2DAsync(out, width, start, pitch, width, count, direction, handle)
         )
-    )
 
 
 def snapshot_host(src: torch.Tensor) -> torch.Tensor:

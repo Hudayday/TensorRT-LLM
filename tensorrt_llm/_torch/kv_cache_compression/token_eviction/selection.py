@@ -47,23 +47,12 @@ def _fold_union_ranks_kernel(
     tl.store(selection_scores_rows + request * WIDTH + token, folded, mask=mask)
 
 
-def fold_union_ranks(
-    gathered_rows: torch.Tensor,
-    selection_scores_rows: torch.Tensor,
-    *,
-    request_count: int,
-) -> None:
-    """Max-fold TP rank-local score rows into the global union rows."""
-    width = int(selection_scores_rows.shape[1])
-    tp_size = int(gathered_rows.shape[0]) // request_count
-    block = 1024
+def fold_union_ranks(gathered: torch.Tensor, scores: torch.Tensor, *, request_count: int) -> None:
+    """Reduce the ranks that serve the same requests."""
+    width, block = scores.shape[1], 1024
+    ranks = gathered.shape[0] // request_count
     _fold_union_ranks_kernel[(request_count, triton.cdiv(width, block))](
-        gathered_rows,
-        selection_scores_rows,
-        request_count,
-        TP_SIZE=tp_size,
-        WIDTH=width,
-        BLOCK=block,
+        gathered, scores, request_count, TP_SIZE=ranks, WIDTH=width, BLOCK=block
     )
 
 
@@ -148,23 +137,23 @@ def _settle_ties_kernel(
 
 
 def settle_ties(
-    selection_scores_rows: torch.Tensor,
-    selection_row_lengths: torch.Tensor,
-    prompt_lengths: torch.Tensor,
-    provisional_rows: torch.Tensor,
-    kept_ordinal_rows: torch.Tensor,
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    prompts: torch.Tensor,
+    provisional: torch.Tensor,
+    kept: torch.Tensor,
     *,
     request_count: int,
-    selection_rows_per_request: int,
 ) -> None:
-    """Settle TopK score ties into ascending absolute token ordinals."""
-    _settle_ties_kernel[(request_count, selection_rows_per_request)](
-        selection_scores_rows,
-        selection_row_lengths,
-        prompt_lengths,
-        provisional_rows,
-        kept_ordinal_rows,
-        WIDTH=int(selection_scores_rows.shape[1]),
-        KEEP_COUNT=int(kept_ordinal_rows.shape[1]),
-        SELECTION_ROWS=selection_rows_per_request,
+    """Settle TopK ties into ascending absolute token positions."""
+    rows = scores.shape[0] // request_count
+    _settle_ties_kernel[(request_count, rows)](
+        scores,
+        lengths,
+        prompts,
+        provisional,
+        kept,
+        WIDTH=scores.shape[1],
+        KEEP_COUNT=kept.shape[1],
+        SELECTION_ROWS=rows,
     )
