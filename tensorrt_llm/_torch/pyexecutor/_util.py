@@ -6285,17 +6285,6 @@ def create_py_executor_resources(
             resources[ResourceManagerType.KV_CACHE_MANAGER],
             resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
         )
-    if isinstance(compression_manager, KVCacheCompressionManager):
-        if compression_manager.sparse_selection_spec is not None:
-            compression_manager.sparse_selection_spec.availability()
-        if compression_manager.query_window_spec is not None:
-            from ..kv_cache_compression.inputs import QueryWindows
-
-            compression_manager.query_windows = QueryWindows.bind(
-                compression_manager.query_window_spec,
-                model_engine,
-                capacity=max_num_sequences,
-                is_disagg=is_disagg)
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the
@@ -6308,6 +6297,18 @@ def create_py_executor_resources(
     if cross_kv_cache_manager is not None:
         resource_manager.resource_managers.move_to_end(
             ResourceManagerType.CROSS_KV_CACHE_MANAGER, last=True)
+    if (isinstance(compression_manager, KVCacheCompressionManager)
+            and compression_manager.query_window_spec is not None
+            and (not is_disagg or _disagg_role(llm_args) == "context")):
+        from ..kv_cache_compression.inputs import QueryWindows
+
+        windows = QueryWindows.bind(compression_manager.query_window_spec,
+                                    model_engine,
+                                    capacity=max_num_sequences)
+        if windows.layers:
+            resource_manager.register_resource_manager(
+                ResourceManagerType.KV_CACHE_COMPRESSION_INPUTS, windows)
+            compression_manager.query_windows = windows
     # Iteration-driven compression is the final reconciler after every native
     # KV manager. Cold-page quantization runs only at native storage migration.
     if (ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER

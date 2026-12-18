@@ -30,10 +30,11 @@ import triton
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
-from ..compaction import compact
-from ..eviction import TopKEvictionManager
+from ..token_eviction.compaction import compact
+from ..token_eviction.manager import TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import compute_mean_phase, reduce_per_head_scores
 
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TriAttentionKvCacheCompressionConfig
 
     from ...pyexecutor.llm_request import LlmRequest
+    from ...pyexecutor.scheduler import ScheduledRequests
 
 
 # Required keys for the calibration ``.pt`` consumed by TriAttention.
@@ -56,8 +58,10 @@ _MEAN_PHASE_MAX_POSITION = 1 << 24
 _MEAN_PHASE_MAX_OFFSET = 1 << 16
 
 
-class TriAttentionCompressionManager(TopKEvictionManager):
+class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
+
+    _prepared_generation_batch: Optional["ScheduledRequests"] = None
 
     # ---- construction ----
 
@@ -74,8 +78,6 @@ class TriAttentionCompressionManager(TopKEvictionManager):
                 f"TriAttention budget must be at most 16384 for the Blackwell TopK selector; "
                 f"got {config.budget}"
             )
-        self._batch_workspace_attempts = 0
-        self._batch_workspace_ooms = 0
         self.budget = config.budget
         self.beta = config.beta
         self.eviction_mode = config.eviction_mode
@@ -256,6 +258,27 @@ class TriAttentionCompressionManager(TopKEvictionManager):
         if max_position + _MEAN_PHASE_MAX_OFFSET > _MEAN_PHASE_MAX_POSITION:
             raise ValueError("TriAttention position exceeds the exact-FP32 phase range")
 
+    def on_generation_step_begin(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
+        self._prepared_generation_batch = scheduled_batch
+
+    def on_generation_step_end(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
+        # Overlap can reserve the next batch before the previous batch commits.
+        prepared = self._prepared_generation_batch
+        reserved_ids = (
+            {r.py_request_id for r in prepared.generation_requests}
+            if prepared is not None and prepared is not scheduled_batch
+            else ()
+        )
+        self.evict(
+            (
+                request
+                for request in scheduled_batch.generation_requests
+                if request.state
+                not in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
+            ),
+            reserved_ids=reserved_ids,
+        )
+
     def _eviction_due(self, request: "LlmRequest", decode_width: int) -> bool:
         # The last compact ended at budget + compressed_tokens. A suspended
         # request catches up when it crosses that watermark.
@@ -268,22 +291,6 @@ class TriAttentionCompressionManager(TopKEvictionManager):
                 f"{decode_width} exceeds compiled capacity {self._selection_width_capacity}"
             )
         return decode_width > self.budget
-
-    def _allocate_score_workspace(self, request_count: int) -> Optional[torch.Tensor]:
-        """Acquire batch scratch without releasing the resident fallback."""
-        # Only an allocation failure before scoring can use the serial fallback.
-        self._batch_workspace_attempts += 1
-        try:
-            return self.round_buffers.batch_workspace(self._score_scratch, request_count)
-        except torch.OutOfMemoryError:
-            self._batch_workspace_ooms += 1
-            logger.warning_once(
-                "TriAttention batch score workspace allocation failed; using serial "
-                f"eviction for {request_count} requests "
-                f"(required bytes: {self._score_scratch.nbytes * request_count})",
-                key="triattention_batch_workspace_oom",
-            )
-            return None
 
     def _score_requests(
         self, request_count: int, score_workspace: Optional[torch.Tensor] = None

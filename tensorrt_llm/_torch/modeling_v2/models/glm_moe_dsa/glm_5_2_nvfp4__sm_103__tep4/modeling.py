@@ -2269,10 +2269,6 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
         self.route_misses.clear()
         self.route_misses.update(misses)
 
-    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
-        # Only the non-absorbed MHA path rotates the full query in place.
-        return dict.fromkeys(range(self.num_layers), (self.heads, self.qk_dim, torch.bfloat16))
-
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """Which target runs this step.
 
@@ -4759,8 +4755,6 @@ class PrefillTarget:
             q_in_place=True,
             q_e4m3=fp8,
         )
-        if not fp8 and (capture := step.get("query_capture")) is not None:
-            capture.record_post_rope(layer, q3)
         if fp8 and compiled.rope_par:
             core._count("rope_par", True)
         src, cu_k = lat, None
@@ -5282,8 +5276,6 @@ class PrefillTarget:
         self._check_step_contract(attn_metadata)
         md = attn_metadata
         step = self.step_args(md)
-        if (capture := getattr(md, "query_capture", None)) is not None:
-            step["query_capture"] = capture
         if core._ctx_host_diet:
             self._diet_tables(step)
             # The stream this forward runs on, read once: torch.cuda.current_stream() costs

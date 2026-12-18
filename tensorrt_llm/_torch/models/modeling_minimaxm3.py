@@ -48,7 +48,6 @@ from ..attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
     RopeParams,
-    publish_post_rope_query,
 )
 from ..attention.backends.sparse.minimax_m3 import (
     MiniMaxM3MsaSparseAttention,
@@ -1904,13 +1903,6 @@ class MiniMaxM3Attention(Attention):
         """Whether the MSA fmha_sm100 backend handles this layer's attention."""
         return isinstance(self.attn, MiniMaxM3MsaSparseAttention)
 
-    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
-        if self._msa_backend_active() and (
-            self.main_kv_is_fp8 or self.enable_fused_qkv_index_projection
-        ):
-            return {self.layer_idx: (self.num_heads, self.head_dim, torch.float8_e4m3fn)}
-        return super().post_rope_query_layouts()
-
     def _emit_fp8_main_qkv(self) -> bool:
         """Whether the main-branch fused QK-norm+RoPE should emit FP8 q/k/v.
 
@@ -2031,8 +2023,6 @@ class MiniMaxM3Attention(Attention):
         # Keep token-wise projections and the output projection visible to
         # torch.compile. Only the metadata/cache-dependent attention core is
         # hidden behind the inplace custom op.
-        if position_ids is not None:
-            publish_post_rope_query(attn_metadata, self.layer_idx, q)
         o = self._forward_attention_core(q, k, v, None, None, attn_metadata)
         # all_reduce_params lets the decoder defer the o_proj output AllReduce so
         # it can be fused with post_attention_layernorm (RESIDUAL_RMS_NORM).
@@ -2557,8 +2547,6 @@ class MiniMaxM3Attention(Attention):
             )
             if horizontal is not None:
                 q, idx_q = horizontal
-                if position_ids is not None:
-                    publish_post_rope_query(attn_metadata, self.layer_idx, q)
                 o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
                 return self.o_proj(o, all_reduce_params=all_reduce_params)
             main_size = self.q_size + 2 * self.kv_size
@@ -2570,8 +2558,6 @@ class MiniMaxM3Attention(Attention):
             position_ids, hidden_states, attn_metadata, packed_qkv, packed_idx_qk
         )
 
-        if position_ids is not None:
-            publish_post_rope_query(attn_metadata, self.layer_idx, q)
         o = self._forward_attention_core(q, k, v, idx_q, idx_k, attn_metadata)
         # all_reduce_params lets the decoder defer the o_proj output AllReduce so
         # it can be fused with post_attention_layernorm (RESIDUAL_RMS_NORM).

@@ -11,11 +11,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._errors import UnsupportedError
-from tensorrt_llm._torch.attention.backends.interface import (
-    AttentionInputType,
-    AttentionMetadata,
-    publish_post_rope_query,
-)
+from tensorrt_llm._torch.attention.backends.interface import AttentionInputType, AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.cute_dsl_utils import (
@@ -1536,8 +1532,6 @@ def forward_sparse_attn(
         if self.apply_rotary_emb:
             assert ctx_position_ids is not None
             k_pe_ctx = self.apply_rope(q_ctx, k_pe_ctx, ctx_position_ids)
-            if self._fused_quant_q_buffer is None:
-                publish_post_rope_query(attn_metadata, self.layer_idx, q_ctx)
 
         context_o_lora_bmm_input = forward_context_sparse_attn(
             self,

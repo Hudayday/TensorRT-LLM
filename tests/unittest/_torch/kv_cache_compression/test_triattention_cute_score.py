@@ -417,7 +417,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                     tri, "_execute_eviction_round", wraps=tri._execute_eviction_round
                 ) as execute,
             ):
-                tri._evict_due_requests(batch)
+                tri.on_generation_step_end(batch)
             torch.cuda.synchronize()
             allocate.assert_called_once()
             assert (

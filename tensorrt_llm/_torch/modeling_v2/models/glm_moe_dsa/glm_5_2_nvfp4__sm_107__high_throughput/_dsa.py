@@ -13,7 +13,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
     AttentionMetadata,
-    publish_post_rope_query,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSABackendForwardArgs
@@ -86,7 +85,6 @@ def forward_context_sparse_attn(
         self.mqa.mla_rope_append_paged_kv_assign_q(
             q, latent_cache, attn_metadata, is_generation=False
         )
-        publish_post_rope_query(attn_metadata, self.layer_idx, q)
         # The append kernel wrote the NVFP4 pool; also write the mixed-precision high pool.
         if attn_metadata.has_mixed_precision_high_rows:
             store_mixed_precision_high_rows(
@@ -227,7 +225,6 @@ def _forward_dsa_attn(
         if self.apply_rotary_emb:
             assert ctx_position_ids is not None
             k_pe_ctx = self.apply_rope(q_ctx, k_pe_ctx, ctx_position_ids)
-            publish_post_rope_query(attn_metadata, self.layer_idx, q_ctx)
 
         forward_context_sparse_attn(
             self,
@@ -346,8 +343,6 @@ def forward_sparse_mla_kvcache_bf16(
         trtllm_attention.mla_rope_append_paged_kv_assign_q(
             q, latent_cache, attn_metadata, is_generation=is_generation
         )
-    if not is_generation:
-        publish_post_rope_query(attn_metadata, self.layer_idx, q)
 
     num_tokens = q.shape[0]
     q_nope, q_rope = q.view(-1, self.num_heads_tp, self.qk_head_dim).split(

@@ -114,7 +114,9 @@ def build_compaction(**overrides):
     destination bases, and hands the test's pre-settled
     ``kept_token_ordinals`` in as the decision rows. Returns the opaque
     ``params`` plus a test-side mirror of the caller-owned inputs."""
-    from tensorrt_llm._torch.kv_cache_compression.compaction import build_compaction_params
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+        build_compaction_params,
+    )
 
     args = dict(
         eviction_mode="union",
@@ -210,7 +212,7 @@ def run_compaction(compaction):
     """Replica of the round's move stage in production order: SWA
     destination rebase, then ``compact`` loops the opaque params (each packs
     its decision rows into move sources and fires its native moves)."""
-    from tensorrt_llm._torch.kv_cache_compression.compaction import compact
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import compact
 
     if compaction["swa_destination_bases"] is not None:
         torch.add(
@@ -376,8 +378,8 @@ def make_eviction_request(
     target_cache=None,
     draft_cache=None,
 ):
-    """One due request shaped exactly like ``_evict_due_requests`` builds."""
-    from tensorrt_llm._torch.kv_cache_compression.eviction import _EvictionRequest
+    """One due request shaped exactly like ``on_generation_step_end`` builds."""
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import _EvictionRequest
 
     if request is None:
         request = SimpleNamespace(
@@ -414,7 +416,7 @@ def make_request(request_id, **overrides):
 
 @contextmanager
 def mocked_eviction_internals(manager):
-    """Run the real ``_evict_due_requests`` transaction around a mocked round executor."""
+    """Run the real ``on_generation_step_end`` transaction around a mocked round executor."""
     with mock.patch.object(manager, "_execute_eviction_round") as execute:
         yield SimpleNamespace(execute=execute)
 

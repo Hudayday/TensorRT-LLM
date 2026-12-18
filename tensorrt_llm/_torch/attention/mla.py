@@ -62,12 +62,7 @@ from .backends import (
     TrtllmAttentionMetadata,
 )
 from .backends.fmha.registry import FmhaCls
-from .backends.interface import (
-    AttentionBackend,
-    PositionalEmbeddingParams,
-    PredefinedAttentionMask,
-    publish_post_rope_query,
-)
+from .backends.interface import AttentionBackend, PositionalEmbeddingParams, PredefinedAttentionMask
 from .backends.sparse.hooks import get_sparse_mla_hooks
 from .backends.sparse.mixed_precision_high_rows import store_mixed_precision_high_rows
 from .backends.utils import create_attention
@@ -1011,12 +1006,6 @@ class MLA(nn.Module):
         self._weights_transformed = False
         self._init_fused_q_fp8_context()
 
-    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
-        """Only publish the full query before the non-rotary heads are absorbed."""
-        if not self.qk_rope_head_dim or not self.register_to_config:
-            return {}
-        return {self.layer_idx: (self.num_context_heads, self.qk_head_dim, self.dtype)}
-
     def apply_rope(
         self,
         q: torch.Tensor,
@@ -1319,8 +1308,6 @@ class MLA(nn.Module):
 
             if self.llama_4_scaling:
                 q_ctx = self._attention_scaling(q_ctx, position_ids[..., :num_ctx_tokens])
-            if self.apply_rotary_emb:
-                publish_post_rope_query(attn_metadata, self.layer_idx, q_ctx)
 
             self.forward_context(
                 q_ctx,
@@ -1475,7 +1462,6 @@ class MLA(nn.Module):
                 )
             assert latent_cache is not None
             self.mha.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
-            publish_post_rope_query(attn_metadata, self.layer_idx, q)
             k_pe = latent_cache[:, self.kv_lora_rank :]
         k = torch.empty_like(q).view(-1, self.num_context_heads, self.qk_head_dim)
         if self._use_kvbproj_strided_out():
@@ -1528,7 +1514,6 @@ class MLA(nn.Module):
 
         # apply RoPE, append compressed_kv + k_pe to paged kv cache and assign q_pe to q
         trtllm_attention.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
-        publish_post_rope_query(attn_metadata, self.layer_idx, q)
 
         # copy full_compressed_kv and full_k_pe from paged kv cache
         full_compressed_kv, full_k_pe = trtllm_attention.load_paged_kv_cache_for_mla(
@@ -1591,7 +1576,6 @@ class MLA(nn.Module):
         # Match the FP8 KV path: fuse Q/K RoPE with the cache append, then
         # consume the rotated current K directly from latent_cache.
         trtllm_attention.append_fp4_mla_context_cache(q, latent_cache, attn_metadata)
-        publish_post_rope_query(attn_metadata, self.layer_idx, q)
         current_k_pe = latent_cache.reshape(
             -1,
             self.kv_lora_rank + self.qk_rope_head_dim,
@@ -1643,7 +1627,6 @@ class MLA(nn.Module):
         trtllm_attention = cast(TrtllmAttention, self.mha)
         # apply RoPE, append compressed_kv + k_pe to paged kv cache and assign q_pe to q
         trtllm_attention.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
-        publish_post_rope_query(attn_metadata, self.layer_idx, q)
         current_k_pe = latent_cache.view([-1, self.kv_lora_rank + self.qk_rope_head_dim])[
             :, self.kv_lora_rank :
         ]

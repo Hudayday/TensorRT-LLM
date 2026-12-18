@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keep a fixed number of decode positions per decision row during generation."""
+"""Select and compact confirmed KV tokens on request from a compression policy."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Sequence
 from itertools import pairwise
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -33,14 +33,14 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
     copy_batch_block_offsets_to_device,
 )
+from tensorrt_llm.logger import logger
 
-from ..distributed import allgather
-from ..distributed.communicator import Distributed
-from ..modules.top_k import TopK, TopKImplementation
-from ..pyexecutor import device_copy
-from ..pyexecutor.llm_request import LlmRequestState
-from ..pyexecutor.resource_manager import KVCacheCompressionManager
-from .buffers import CompressionBuffers
+from ...distributed import allgather
+from ...distributed.communicator import Distributed
+from ...modules.top_k import TopK, TopKImplementation
+from ...pyexecutor import device_copy
+from ...pyexecutor.resource_manager import KVCacheCompressionManager
+from ..buffers import CompressionBuffers
 from .compaction import build_compaction_params, compact
 from .selection import fold_union_ranks, settle_ties
 
@@ -48,8 +48,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
-    from ..pyexecutor.llm_request import LlmRequest
-    from ..pyexecutor.scheduler import ScheduledRequests
+    from ...pyexecutor.llm_request import LlmRequest
 
 
 class _EvictionRequest(NamedTuple):
@@ -88,7 +87,7 @@ def _allocate_block_offset_snapshot(
     return block_offsets_host, block_offsets_device
 
 
-class EvictionManager(KVCacheCompressionManager):
+class TokenEvictionManager(KVCacheCompressionManager):
     """Keep the prompt, a fixed budget of decode tokens and the in-flight tail.
 
     Host selectors return ascending positions. Device selectors write absolute cache
@@ -96,9 +95,12 @@ class EvictionManager(KVCacheCompressionManager):
     """
 
     budget: int
+    _selection_width_capacity: int
+    _score_scratch: torch.Tensor | None = None
+    _batch_workspace_attempts = 0
+    _batch_workspace_ooms = 0
     _host_indices: np.ndarray | None = None
     _compaction_done_event: torch.cuda.Event | None = None
-    _prepared_generation_batch: ScheduledRequests | None = None
     _union_tp_mapping: Mapping | None = None
 
     def bind_kv_cache_managers(
@@ -315,40 +317,27 @@ class EvictionManager(KVCacheCompressionManager):
         if self._swa_window is not None:
             self._request_metadata_host_np[-1, row] = prompt + self._swa_rebase_delta
 
-    def _decide(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
-        """Device selectors write the bound rows here. Host positions arrived with metadata."""
+    def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
+        """Compact live caches when the policy has a confirmed source interval.
 
-    def on_generation_step_begin(self, scheduled_batch: ScheduledRequests, **kwargs) -> None:
-        """Remember the next batch: overlap prepares it before updating the previous batch."""
-        self._prepared_generation_batch = scheduled_batch
-
-    def on_generation_step_end(self, scheduled_batch: ScheduledRequests, **kwargs) -> None:
-        """Compact after native KV-cache updates finalize the iteration.
-
-        KVCacheManagerV2 must run first so capacity includes the written token and any rewind.
+        The caller must order cache writes before this call. Include the next step's
+        reservations in reserved_ids. Ranks sharing scores must call together, even
+        when their local request list is empty.
         """
-        self._evict_due_requests(scheduled_batch)
-
-    # ---- eviction round ----
+        if self._union_tp_mapping is None:
+            due = self._collect_eviction_requests(requests, reserved_ids)
+        else:
+            due = self._shared_eviction_requests(requests, reserved_ids)
+        if due:
+            self._run_eviction(due)
 
     def _collect_eviction_requests(
-        self, scheduled_batch: ScheduledRequests
+        self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
     ) -> list[_EvictionRequest]:
         manager = self.kv_cache_manager
         eviction_requests: list[_EvictionRequest] = []
-        # With overlap, the next batch reserves KV before the previous batch is
-        # compacted. Those reserved slots are a byte-preserved tail, not score input.
-        prepared_batch = self._prepared_generation_batch
-        overlap_request_ids = (
-            {request.py_request_id for request in prepared_batch.generation_requests}
-            if prepared_batch is not None and prepared_batch is not scheduled_batch
-            else set()
-        )
-        for request in scheduled_batch.generation_requests:
-            if request.is_dummy or request.state in (
-                LlmRequestState.GENERATION_COMPLETE,
-                LlmRequestState.CONTEXT_INIT,
-            ):
+        for request in requests:
+            if request.is_dummy:
                 continue
             request_id = request.py_request_id
             target_cache = manager.kv_cache_map.get(request_id)
@@ -363,7 +352,7 @@ class EvictionManager(KVCacheCompressionManager):
                 if not draft_cache.is_active:
                     continue
             target_tail_length = self._num_extra_kv_tokens + (
-                self._overlap_tail_length if request_id in overlap_request_ids else 0
+                self._overlap_tail_length if request_id in reserved_ids else 0
             )
             source_length = int(target_cache.capacity) - target_tail_length
             if source_length < target_cache.history_length:
@@ -384,19 +373,13 @@ class EvictionManager(KVCacheCompressionManager):
             )
         return eviction_requests
 
-    def _evict_due_requests(self, scheduled_batch: ScheduledRequests) -> None:
-        if self._union_tp_mapping is None:
-            requests = self._collect_eviction_requests(scheduled_batch)
-        else:
-            requests = self._shared_eviction_requests(scheduled_batch)
-        if requests:
-            self._run_eviction(requests)
-
-    def _shared_eviction_requests(self, batch: ScheduledRequests) -> list[_EvictionRequest]:
+    def _shared_eviction_requests(
+        self, candidates: Iterable[LlmRequest], reserved_ids: Collection[int]
+    ) -> list[_EvictionRequest]:
         """Agree on the row order before any rank enters a score collective."""
         group = Distributed.get(self._union_tp_mapping)
         try:
-            requests = self._collect_eviction_requests(batch)
+            requests = self._collect_eviction_requests(candidates, reserved_ids)
         except (KeyError, RuntimeError, ValueError):
             # Peers must leave the count exchange even if local validation failed.
             group.tp_allgather_int64([-1], prefer_cpu=True)
@@ -425,8 +408,36 @@ class EvictionManager(KVCacheCompressionManager):
             raise RuntimeError("TP ranks disagree on eviction requests or lengths")
         return requests
 
+    def _try_score_workspace(self, request_count: int) -> torch.Tensor | None:
+        # All TP peers must run the same number of score collectives.
+        if request_count <= 1 or self._union_tp_mapping is not None or self._score_scratch is None:
+            return None
+        # Only an allocation failure before scoring can use the serial fallback.
+        self._batch_workspace_attempts += 1
+        try:
+            return self.round_buffers.batch_workspace(self._score_scratch, request_count)
+        except torch.OutOfMemoryError:
+            self._batch_workspace_ooms += 1
+            logger.warning_once(
+                "Could not allocate batch score workspace. Use serial "
+                f"eviction for {request_count} requests "
+                f"(required bytes: {self._score_scratch.nbytes * request_count})",
+                key="token_eviction_batch_workspace_oom",
+            )
+            return None
+
     def _run_eviction(self, requests: list[_EvictionRequest]) -> None:
-        self._execute_eviction_round(requests)
+        if self._host_indices is None and len(requests) > 1:
+            workspace = self._try_score_workspace(len(requests))
+            if workspace is None:
+                for item in requests:
+                    single = [item]
+                    self._execute_eviction_round(single)
+                    self._publish_eviction(single)
+                return
+            self._execute_eviction_round(requests, score_workspace=workspace)
+        else:
+            self._execute_eviction_round(requests)
         self._publish_eviction(requests)
 
     def _publish_eviction(self, eviction_requests: Sequence[_EvictionRequest]) -> None:
@@ -476,7 +487,16 @@ class EvictionManager(KVCacheCompressionManager):
                 self._staging_reuse_event.record(stream)
 
             request_count = len(eviction_requests)
-            self._decide(request_count, score_workspace)
+            if self._host_indices is None:
+                self._score_requests(request_count, score_workspace)
+                if self._union_tp_mapping is not None:
+                    gathered = allgather(
+                        self._selection_scores_rows[:request_count], self._union_tp_mapping, dim=0
+                    )
+                    fold_union_ranks(
+                        gathered, self._selection_scores_rows, request_count=request_count
+                    )
+                self._select_kept_ordinals(request_count)
             compact(self._compaction_params, request_count)
         finally:
             # Target and draft V2 managers share this execution stream.
@@ -572,12 +592,6 @@ class EvictionManager(KVCacheCompressionManager):
                     f"{draft_capacity} tokens"
                 )
 
-
-class TopKEvictionManager(EvictionManager):
-    """Reduce local scores when ranks share a decision, then select stable top-k rows."""
-
-    _selection_width_capacity: int
-
     def _bind_top_k(self, rows_per_request: int, tp_size: int) -> None:
         self._selection_rows_per_request = rows_per_request
         width = self._selection_width_capacity
@@ -600,37 +614,9 @@ class TopKEvictionManager(EvictionManager):
             self.budget, dtype=torch.int32, rows_per_request=rows_per_request
         )
 
-    def _run_eviction(self, eviction_requests: list[_EvictionRequest]) -> None:
-        score_workspace = self._try_score_workspace(len(eviction_requests))
-        if score_workspace is None:
-            for item in eviction_requests:
-                super()._run_eviction([item])
-        else:
-            self._execute_eviction_round(eviction_requests, score_workspace=score_workspace)
-            self._publish_eviction(eviction_requests)
-
-    def _try_score_workspace(self, request_count: int) -> torch.Tensor | None:
-        # All ranks must issue one score collective per request regardless of free memory.
-        if request_count <= 1 or self._union_tp_mapping is not None:
-            return None
-        return self._allocate_score_workspace(request_count)
-
-    def _allocate_score_workspace(self, request_count: int) -> torch.Tensor | None:
-        """Return optional batch scratch. By default, score one request at a time."""
-        return None
-
     def _score_requests(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
         """Write local scores, row lengths and any SWA destination bases."""
         raise NotImplementedError
-
-    def _decide(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
-        self._score_requests(request_count, score_workspace)
-        if self._union_tp_mapping is not None:
-            gathered = allgather(
-                self._selection_scores_rows[:request_count], self._union_tp_mapping, dim=0
-            )
-            fold_union_ranks(gathered, self._selection_scores_rows, request_count=request_count)
-        self._select_kept_ordinals(request_count)
 
     def _select_kept_ordinals(self, request_count: int) -> None:
         """Select top-k tokens and settle score ties into kept-ordinal rows."""
@@ -639,7 +625,7 @@ class TopKEvictionManager(EvictionManager):
         if request_count == 1:
             # Pin the warmed resident path to this specialization: caller-owned
             # outputs and REREAD need no spill buffer or adaptive kernel dispatch.
-            from ..custom_ops.cute_dsl_custom_ops import CuteDSLTopKDecodeSingleCTARunner
+            from ...custom_ops.cute_dsl_custom_ops import CuteDSLTopKDecodeSingleCTARunner
 
             CuteDSLTopKDecodeSingleCTARunner.forward(
                 input_values=self._selection_scores_rows[:rows],

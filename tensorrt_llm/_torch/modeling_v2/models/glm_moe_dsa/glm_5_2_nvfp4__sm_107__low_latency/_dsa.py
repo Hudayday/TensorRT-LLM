@@ -9,10 +9,7 @@ from typing import List, Optional
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import (
-    AttentionMetadata,
-    publish_post_rope_query,
-)
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSABackendForwardArgs
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling
@@ -290,7 +287,6 @@ def _forward_dsa_attn(
         if self.apply_rotary_emb:
             assert ctx_position_ids is not None
             k_pe_ctx = self.apply_rope(q_ctx, k_pe_ctx, ctx_position_ids)
-            publish_post_rope_query(attn_metadata, self.layer_idx, q_ctx)
 
         forward_context_sparse_attn(
             self,

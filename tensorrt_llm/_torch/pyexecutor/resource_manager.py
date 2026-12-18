@@ -73,12 +73,11 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.interface import \
         AttentionMetadata
-    from tensorrt_llm._torch.kv_cache_compression.inputs import (
-        QueryWindows, QueryWindowSpec, SparseSelectionSpec)
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
+    from ..kv_cache_compression.inputs import QueryWindows, QueryWindowSpec
     from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 BlocksPerWindow = Dict[int, Tuple[
@@ -167,6 +166,7 @@ class ResourceManagerType(enum.Enum):
     SEQ_SLOT_MANAGER = "SEQ_SLOT_MANAGER"
     SPEC_RESOURCE_MANAGER = "SPEC_RESOURCE_MANAGER"
     KV_CACHE_COMPRESSION_MANAGER = "KV_CACHE_COMPRESSION_MANAGER"
+    KV_CACHE_COMPRESSION_INPUTS = "KV_CACHE_COMPRESSION_INPUTS"
 
 
 def is_context_only_kv_cache(
@@ -3086,7 +3086,6 @@ class KVCacheCompressionManager(BaseResourceManager):
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
     query_window_spec: Optional["QueryWindowSpec"] = None
-    sparse_selection_spec: Optional["SparseSelectionSpec"] = None
     query_windows: Optional["QueryWindows"] = None
     #: Version of the page format this method's cold-page codec writes. A
     #: method that provides a codec sets it, and raises it whenever the same
@@ -3258,11 +3257,6 @@ class KVCacheCompressionManager(BaseResourceManager):
     # iteration; they translate into the semantic lifecycle hooks above.  #
     # ================================================================== #
 
-    def shutdown(self) -> None:
-        if self.query_windows is not None:
-            self.query_windows.close()
-            self.query_windows = None
-
     def get_max_resource_count(self) -> int:
         """The compression manager does not own physical resources (the V2
         cache manager does). Returns 0 so PyExecutor's scheduler does not gate
@@ -3282,8 +3276,6 @@ class KVCacheCompressionManager(BaseResourceManager):
         """
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
-                if self.query_windows is not None and not req.is_dummy:
-                    self.query_windows.start(req)
                 self.on_request_init(req)
         self.on_generation_step_begin(scheduled_batch)
 
@@ -3312,11 +3304,7 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
-        try:
-            self.on_request_finish(request)
-        finally:
-            if self.query_windows is not None and not request.is_dummy:
-                self.query_windows.release(request)
+        self.on_request_finish(request)
 
 
 class ResourceManager:

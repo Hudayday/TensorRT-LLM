@@ -3,6 +3,7 @@
 
 import math
 import weakref
+from contextlib import contextmanager
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -540,8 +541,6 @@ class Attention(nn.Module):
     # o_proj's E4M3 input (AttentionForwardArgs.gated_out_scale).
     offers_gated_fp8_out: bool = False
 
-    skip_rope: bool = False
-
     def __init__(
         self,
         *,
@@ -913,21 +912,29 @@ class Attention(nn.Module):
                                 or self.o_proj.has_fp8_rowwise
                                 or self.o_proj.has_w4a8_nvfp4_fp8)
 
-    def post_rope_query_layouts(
-            self) -> dict[int, tuple[int, int, torch.dtype]]:
-        """Expose Q only when the module applies RoPE before the attention backend."""
-        if (self.layer_idx is None or self.rope_fusion
-                or self.rotary_emb is None or self.skip_rope
-                or not self.register_to_config):
-            return {}
-        return {
-            self.layer_idx: (self.num_heads, self.head_dim, self.qkv_proj.dtype)
-        }
-
     def split_qkv(self, q, k=None, v=None):
         if k is None and v is None:
             q, k, v = q.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         return q, k, v
+
+    @contextmanager
+    def observe_queries(self, observer):
+        """Observe this layer's preprocessed query for the lifetime of a subscription."""
+        if "preprocess_qkv" in vars(self):
+            raise RuntimeError(
+                "This layer already has a custom QKV preprocessor")
+        preprocess = self.preprocess_qkv
+
+        def observed(qkv, position_ids, attn_metadata=None):
+            result = preprocess(qkv, position_ids, attn_metadata)
+            observer(self, result[0], position_ids, result[-1])
+            return result
+
+        self.preprocess_qkv = observed
+        try:
+            yield
+        finally:
+            del self.preprocess_qkv
 
     def preprocess_qkv(
         self,
@@ -1380,11 +1387,6 @@ class Attention(nn.Module):
         q, k, v, gate, kv_append = self.preprocess_qkv(
             qkv, position_ids, attn_metadata if self.use_gqa_decode_fmha
             and not self._use_custom_inplace_op(attn_metadata) else None)
-        capture = getattr(attn_metadata, "query_capture", None)
-        if (capture is not None and position_ids is not None
-                and not self.rope_fusion and not self.skip_rope
-                and (kv_append is None or kv_append.fold is None)):
-            capture.record_post_rope(self.layer_idx, q)
         q, k, v = self.convert_qkv(q, k, v)
 
         if attention_sinks is not None:

@@ -313,9 +313,6 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         self.kv_scale_quant_orig: torch.Tensor | None = None
         self._derived = False
 
-    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
-        return dict.fromkeys(self.attn_layers, (self.heads_q, self.head_dim, torch.bfloat16))
-
     def post_load_weights(self) -> None:
         """Derive what the targets read, then build them, now that the weights are real.
 
@@ -748,7 +745,7 @@ class PrefillTarget:
     def rows_selected(self) -> bool:
         return self._step is not None and self._step.row_slice is not None
 
-    def _attention(self, L: _Layer, x, residual, positions, capture):
+    def _attention(self, L: _Layer, x, residual, positions):
         core = self.core
         step = self._step
         rows = step.num_tokens
@@ -768,8 +765,6 @@ class PrefillTarget:
             core.rotary_dim,
             core.mrope_section,
         )
-        if capture is not None:
-            capture.record_post_rope(i, qkv)
         attn_out = torch.empty([rows, core.q_width], dtype=x.dtype, device=x.device)
         attention_sm120(
             qkv,
@@ -867,10 +862,9 @@ class PrefillTarget:
         )
         residual = h
         x = flashinfer_gemma_rmsnorm(h, core.layers_view[0].in_norm, core.eps)
-        capture = getattr(attn_metadata, "query_capture", None)
         for L in core.layers_view:
             if L.is_attn:
-                x, residual = self._attention(L, x, residual, positions, capture)
+                x, residual = self._attention(L, x, residual, positions)
             else:
                 x = self._gdn(L, x)
             h, residual = _post_attention_norm(core, L, x, residual, rows)

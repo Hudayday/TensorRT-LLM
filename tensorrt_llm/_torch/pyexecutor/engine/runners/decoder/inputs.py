@@ -47,7 +47,6 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     get_request_tokens_per_gen_step,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    KVCacheCompressionManager,
     KVCacheManager,
     ResourceManager,
     ResourceManagerType,
@@ -1414,7 +1413,6 @@ class DecoderInputPreparer:
         """
         self.step_contexts = None
         self.promoted_contexts = len(promoted_context_request_ids)
-        attn_metadata.query_capture = None
         set_per_request_prefill_cuda_graph_flag(False)
         self.moe_graph_padding = None
         if spec_metadata is not None:
@@ -1547,19 +1545,6 @@ class DecoderInputPreparer:
         )
         host.locality_domain_reorder = locality_domain_forkjoin_enabled(kv_cache_manager)
         self._pack_context_requests(host, scheduled_requests)
-        if host.num_ctx_requests and not is_dummy and resource_manager is not None:
-            compression = resource_manager.get_resource_manager(
-                ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
-            )
-            if (
-                isinstance(compression, KVCacheCompressionManager)
-                and compression.query_windows is not None
-            ):
-                attn_metadata.query_capture = compression.query_windows.plan(
-                    scheduled_requests.context_requests,
-                    host.lists.request_ids,
-                    host.lists.sequence_lengths,
-                )
         self._classify_generation_requests(
             host,
             scheduled_requests,

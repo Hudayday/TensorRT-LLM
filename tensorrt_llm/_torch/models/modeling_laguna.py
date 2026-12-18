@@ -31,7 +31,6 @@ from ..attention.backends.interface import (
     PositionalEmbeddingParams,
     PredefinedAttentionMask,
     RopeParams,
-    publish_post_rope_query,
 )
 from ..attention.qk_norm_attention import QKNormRoPEAttention
 from ..distributed import AllReduce, AllReduceParams
@@ -409,8 +408,6 @@ class LagunaAttention(QKNormRoPEAttention):
 
         # QK-norm + RoPE (inherited from QKNormRoPEAttention.apply_rope)
         q, k, v = self.apply_rope(q, k, v, position_ids)
-        if position_ids is not None:
-            publish_post_rope_query(attn_metadata, self.layer_idx, q)
         q, k, v = self.convert_qkv(q, k, v)
 
         window = attention_window_size or self.attention_window_size

@@ -18,7 +18,6 @@ from typing_extensions import Self
 if TYPE_CHECKING:
     from ...attention.backends.prims_ts.vc_attention.quantization import \
         VCAttentionOperands
-    from ...kv_cache_compression.inputs import QueryCapture
     from ...model_config import ModelConfig
     from ...modules.mamba.mamba2_metadata import Mamba2Metadata
     from ...pyexecutor.kv_cache.mixed_precision_staging import \
@@ -131,9 +130,6 @@ class AttentionMetadata:
     mapping: Optional[Mapping] = None
     # Sparse settings for metadata allocation/update; dense metadata leaves it None.
     sparse_metadata_params: Optional[SparseMetadataParams] = None
-    query_capture: Optional["QueryCapture"] = field(default=None,
-                                                    init=False,
-                                                    repr=False)
     # Paged KV-cache block layout:
     # NHD: [max_num_pages, 2, page_size, num_kv_heads, head_dim]
     # HND: [max_num_pages, 2, num_kv_heads, page_size, head_dim]
@@ -898,14 +894,6 @@ class AttentionMetadata:
             cache_name=cache_name,
             capture_graph=capture_graph,
         )
-
-
-def publish_post_rope_query(metadata: AttentionMetadata, layer: int,
-                            query: torch.Tensor) -> None:
-    """Offer an already rotated main query. Standalone backends may omit decoder metadata."""
-    capture = getattr(metadata, "query_capture", None)
-    if capture is not None:
-        capture.record_post_rope(layer, query)
 
 
 class PositionalEmbedder(Protocol):

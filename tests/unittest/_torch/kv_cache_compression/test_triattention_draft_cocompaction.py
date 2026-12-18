@@ -144,7 +144,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
             confirmed += 2
             cache.capacity = confirmed
 
-            manager._evict_due_requests(batch)
+            manager.on_generation_step_end(batch)
 
             published = request.py_num_compressed_tokens
             if published > previous_published:
@@ -240,7 +240,9 @@ def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
 
 # Not cpu_only: reads the page-table snapshot back from a device tensor.
 def test_block_offset_snapshot_width_is_aligned_and_capped():
-    from tensorrt_llm._torch.kv_cache_compression.eviction import _allocate_block_offset_snapshot
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
+        _allocate_block_offset_snapshot,
+    )
 
     anchor_pool = torch.empty(1, 2, 1, 32, 4)
     manager = SimpleNamespace(
@@ -305,9 +307,9 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
         batch = SimpleNamespace(generation_requests=requests)
         if fail_second:
             with pytest.raises(RuntimeError, match="second request failed"):
-                manager._evict_due_requests(batch)
+                manager.on_generation_step_end(batch)
         else:
-            manager._evict_due_requests(batch)
+            manager.on_generation_step_end(batch)
     assert completed == ([0] if fail_second else [0, 1])
     assert requests[1].py_num_compressed_tokens == (0 if fail_second else 4)
     assert target_caches[1].resize.call_count == (0 if fail_second else 1)
@@ -317,7 +319,7 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
 @pytest.mark.cpu_only
 def test_batch_workspace_reuses_allocator_and_reports_oom():
     """Cached allocations bypass driver queries; only allocation OOM is recovered."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import logger
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import logger
 
     manager = _make_triattention()
     manager.round_buffers = CompressionBuffers(2, torch.device("cpu"))

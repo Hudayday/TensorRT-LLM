@@ -11,11 +11,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.attention.backends.interface import (
-    PositionalEmbeddingParams,
-    RopeParams,
-    publish_post_rope_query,
-)
+from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
 from tensorrt_llm._torch.distributed import AllReduceStrategy
@@ -1190,9 +1186,6 @@ class DeepseekV41Attention(nn.Module):
             and is_sm_100f()
         )
 
-    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
-        return {self.layer.layer_idx: (self.num_heads_tp, self.qk_head_dim, self.dtype)}
-
     def _rope_query(
         self, q: torch.Tensor, positions: torch.Tensor, amax: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, bool]:
@@ -2018,7 +2011,6 @@ class DeepseekV41Attention(nn.Module):
         """
         if rows:
             layer_idx = self.layer.layer_idx
-            publish_post_rope_query(attn_metadata, layer_idx, q)
             compression = attn_metadata.get_compression_batch(layer_idx)
             compressed_positions = (
                 attn_metadata.get_compressed_positions(layer_idx)
@@ -2431,9 +2423,6 @@ class DeepseekV41Attention(nn.Module):
                 q, raised = self._rope_query(q, positions, word)
                 if raised:
                     q_amax = word
-            # The FP8-only paths leave the BF16 tensor unwritten.
-            if not direct and ((fused_query and not unit_q) or quant_q is None):
-                publish_post_rope_query(attn_metadata, self.layer.layer_idx, q)
             if query_overlap:
                 self._prepare_done.record()
                 touched = self._touch_output_weights(q.shape[0])

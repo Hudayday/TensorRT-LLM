@@ -318,7 +318,7 @@ def test_glm_dsa_migration_preserves_index_keys_without_observation() -> None:
         ColdPageQuantizationCompressionConfig(quant="turboquant", skip_rope_quantization=True),
         pretrained_config=config,
     )
-    assert provider.query_window_spec is None and provider.sparse_selection_spec is None
+    assert provider.query_window_spec is None
     manager = DSACacheManagerV2(
         KvCacheConfig(
             max_gpu_total_bytes=4 << 20, host_cache_size=16 << 20, enable_block_reuse=False

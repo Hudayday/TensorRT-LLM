@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression import eviction
-from tensorrt_llm._torch.kv_cache_compression.eviction import EvictionManager
+from tensorrt_llm._torch.kv_cache_compression.token_eviction import manager
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 
 from .conftest import (
     encode_block_offsets,
@@ -22,16 +23,22 @@ from .conftest import (
 )
 
 
-class _FixedPositions(EvictionManager):
+class _FixedPositions(TokenEvictionManager):
     budget = 3
     positions: list[int]
 
     def select_tokens(self, prompt_length: int, source_length: int) -> list[int]:
         return self.positions
 
+    def on_request_init(self, request, **kwargs):
+        self.evict([request])
+
+    def on_request_finish(self, request, **kwargs):
+        self.evict([request])
+
 
 def test_direct_positions_compact_two_rounds() -> None:
-    """Reuse one page table and the same decision rows after a cross-page move."""
+    """Compact existing KV at request init and finish with the same page table and decision rows."""
     (pool,) = make_ramp_pools(1, pages=2, device="cuda")
     cache = SimpleNamespace(
         is_active=True, capacity=42, history_length=4, resize=mock.Mock(return_value=True)
@@ -48,7 +55,7 @@ def test_direct_positions_compact_two_rounds() -> None:
     target._stream = torch.cuda.current_stream()
     target.kv_cache_map = {7: cache}
     request = make_request(7, py_prompt_len=4)
-    batch = SimpleNamespace(generation_requests=[request])
+    batch = SimpleNamespace(generation_requests=[request], context_requests=[request])
     method = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     method.bind_kv_cache_managers(target)
     table = encode_block_offsets(torch.tensor([[0, 1, 0, 0]], device="cuda", dtype=torch.int32))
@@ -60,12 +67,36 @@ def test_direct_positions_compact_two_rounds() -> None:
                 cache.capacity = 10
             before = pool.permute(1, 2, 0, 3, 4).reshape(2, 2, -1, 64).clone()
             method.positions = positions
+            # This policy runs at init and finish. Generation alone must not trigger it.
             method.on_generation_step_end(batch)
+            assert cache.resize.call_count == iteration
+            if iteration:
+                request.state = LlmRequestState.GENERATION_COMPLETE
+                method.free_resources(request)
+            else:
+                request.state = LlmRequestState.CONTEXT_INIT
+                request.is_first_context_chunk = True
+                method.prepare_resources(batch)
             expected = before[:, :, [0, 1, 2, 3, *positions, cache.capacity - 1]]
             assert torch.equal(pool[0, :, :, :8], expected)
             assert method._kept_ordinal_rows.data_ptr() == address
             assert request.py_num_compressed_tokens == (34, 36)[iteration]
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
+
+
+@pytest.mark.cpu_only
+def test_explicit_eviction_skips_missing_or_short_caches() -> None:
+    method = _FixedPositions(config=SimpleNamespace())
+    method._num_extra_kv_tokens = 1
+    method.kv_cache_manager = SimpleNamespace(
+        kv_cache_map={
+            1: SimpleNamespace(is_active=False),
+            2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
+        }
+    )
+    with mock.patch.object(method, "_run_eviction") as execute:
+        method.evict([make_request(i, py_prompt_len=4) for i in range(3)])
+        execute.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -94,7 +125,7 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         return np.stack([values, [2] if len(values) == 1 else peer])
 
     with (
-        mock.patch.object(eviction.Distributed, "get") as group,
+        mock.patch.object(manager.Distributed, "get") as group,
         mock.patch.object(method, "_run_eviction") as run,
     ):
         group.return_value.tp_allgather_int64.side_effect = gather
