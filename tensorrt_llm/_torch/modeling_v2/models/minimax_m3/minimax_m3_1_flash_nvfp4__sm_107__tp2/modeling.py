@@ -87,6 +87,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PositionalEmbeddingParams,
     RopeParams,
+    publish_post_rope_query,
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
@@ -127,6 +128,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import modeling_support as _modeling_support
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (
     native_ops,
 )
@@ -4537,6 +4539,9 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
 
     # ---------------------------------------------------------------------------------------------- after the load
 
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        return _modeling_support.post_rope_query_layouts(self)
+
     def post_load_weights(self) -> None:
         """Derive the kernels' state from the loaded weights, then build both targets and every decode kernel.
 
@@ -5948,6 +5953,7 @@ class PrefillTarget:
                     "context_rows": int(step["num_ctx_tokens"]),
                 }
             try:
+                publish_post_rope_query(step["metadata"], i, q)
                 _msa_attention_live(core, i, q, k, v, idx_q, step["metadata"], output)
                 _combine_mxfp8_finish(output)
             finally:

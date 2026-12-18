@@ -900,6 +900,14 @@ class AttentionMetadata:
         )
 
 
+def publish_post_rope_query(metadata: AttentionMetadata, layer: int,
+                            query: torch.Tensor) -> None:
+    """Offer an already rotated main query. Standalone backends may omit decoder metadata."""
+    capture = getattr(metadata, "query_capture", None)
+    if capture is not None:
+        capture.record_post_rope(layer, query)
+
+
 class PositionalEmbedder(Protocol):
     """
     A callable that can apply positional embedding

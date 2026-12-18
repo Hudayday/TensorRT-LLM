@@ -21,6 +21,18 @@ if TYPE_CHECKING:
     from .ops.gemm.mxfp8_state import MxMode
 
 
+def post_rope_query_layouts(core) -> dict[int, tuple[int, int, torch.dtype]]:
+    """The horizontal producer emits FP8 Q even for an NVFP4 cache."""
+    bf16 = (core.heads, core.head_dim, torch.bfloat16)
+    fp8 = (core.heads, core.head_dim, torch.float8_e4m3fn)
+    return {
+        i: fp8
+        if core.main_kv_is_fp8 or (core.fused_projection and i in core.sparse_layers)
+        else bf16
+        for i in range(core.num_layers)
+    }
+
+
 class _CaptureTail(Protocol):
     capture_norm: Callable[..., None]
 

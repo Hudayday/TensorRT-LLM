@@ -89,7 +89,11 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
-from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from tensorrt_llm._torch.attention.backends.interface import (
+    PositionalEmbeddingParams,
+    RopeParams,
+    publish_post_rope_query,
+)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
@@ -120,6 +124,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import modeling_support as _modeling_support
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
 from tensorrt_llm._torch.models.modeling_speculative import (
@@ -2724,6 +2729,9 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
 
     # ---------------------------------------------------------------------------------------------- after the load
 
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        return _modeling_support.post_rope_query_layouts(self)
+
     def post_load_weights(self) -> None:
         """Derive the kernels' state from the loaded weights, then build both targets and every decode kernel.
 
@@ -3594,6 +3602,7 @@ class PrefillTarget:
         selection, the FMHA over the context rows and any generation rows beside them)."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
+        publish_post_rope_query(step["metadata"], i, q)
         live = int(step["num_tokens"])
         q_live, out_live = q[:live], output[:live]
         k_live = k[:live] if k is not None else None

@@ -52,7 +52,10 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionMetadata,
+    publish_post_rope_query,
+)
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
@@ -428,6 +431,10 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
             "rope_dim": rope_dim,
             "rope_base": self.theta,
         }
+
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        d = self.dims
+        return dict.fromkeys(range(d.num_layers), (d.heads, d.qk_dim, self.w["embed"].dtype))
 
     def post_load_weights(self) -> None:
         """Build the two targets, now that the weights are real.
@@ -1104,6 +1111,7 @@ class PrefillTarget:
                     beam_width=1,
                     quant_mode=quant_mode,
                 )
+                publish_post_rope_query(md, i, q_ctx)
                 ckv_full, k_pe_full = load_paged_kv_cache_for_mla(
                     out_dtype=dt,
                     num_contexts=num_ctx,

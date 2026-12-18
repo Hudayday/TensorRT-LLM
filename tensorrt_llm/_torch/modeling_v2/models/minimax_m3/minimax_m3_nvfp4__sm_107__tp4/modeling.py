@@ -88,6 +88,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PositionalEmbeddingParams,
     RopeParams,
+    publish_post_rope_query,
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
@@ -2126,6 +2127,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
 
     # ---------------------------------------------------------------------------------------------- after the load
 
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        return _modeling_support.post_rope_query_layouts(self)
+
     def post_load_weights(self) -> None:
         """Derive the kernels' state from the loaded weights, then build both targets and every decode kernel.
 
@@ -3002,6 +3006,7 @@ class PrefillTarget:
         if is_torch_compiling():
             prefill_attention(None, position_ids, q, k, v, idx_qk, output, self._core_key, i)
             return output
+        publish_post_rope_query(step["metadata"], i, q)
         _msa_attention_live(core, i, q, k, v, idx_q, step["metadata"], output)
         return output
 

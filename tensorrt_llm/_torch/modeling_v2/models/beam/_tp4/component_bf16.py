@@ -418,6 +418,10 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         out = self.all_reduce(part)
         return out
 
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        layout = (self.local_heads, self.head_dim, torch.bfloat16)
+        return {i: layout for i in self.layers if self.schedule.is_sliding(i)}
+
     @torch.no_grad()
     def attention(
         self,
@@ -450,6 +454,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
             )
         step = _attention.step_args(md, layer)
         sliding = self.schedule.is_sliding(layer)
+        capture = getattr(md, "query_capture", None)
         part = _attention.attention(
             h,
             positions,
@@ -468,6 +473,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
             eps=self.eps,
             rope_theta=self.rope_theta if sliding else None,
             window=self.window if sliding else step["max_seq_len"],
+            on_post_rope=partial(capture.record_post_rope, layer) if capture is not None else None,
         )
         out = self.all_reduce(part)
         return out

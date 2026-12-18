@@ -52,7 +52,7 @@ call. The metadata checks read host tensors only.
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import Callable, Mapping
 
 import torch
 
@@ -427,6 +427,7 @@ def attention(
     eps: float,
     rope_theta: float | None,
     window: int,
+    on_post_rope: Callable[[torch.Tensor], None] | None = None,
 ) -> torch.Tensor:
     """Normalized input [T, hidden] -> attention output [T, hidden], before post_attention_layernorm.
 
@@ -448,6 +449,8 @@ def attention(
     sliding = rope_theta is not None
     if sliding:
         qa, ka = beam_neox_rope(qn, kn, positions, rope_theta, 1.0)
+        if on_post_rope is not None:
+            on_post_rope(qa)
     else:
         qa, ka = beam_nope_query_scale(qn, positions), kn
     qkv = torch.cat((qa.reshape(T, heads * d), ka.reshape(T, kv_heads * d), v), dim=-1)

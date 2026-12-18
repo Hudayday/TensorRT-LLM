@@ -1165,6 +1165,9 @@ class Qwen435bA3bFp8Core(DecoderModel):
                 qwen4_exp_hc_decode_rows_mix(low, rstd, up, out, norm, c)
         torch.cuda.synchronize(device)
 
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        return dict.fromkeys(self.attn_layers, (self.heads_q, self.head_dim, torch.bfloat16))
+
     def post_load_weights(self) -> None:
         """Derive load-time tensors and build the targets; a shell hook, not an override.
 
@@ -4051,7 +4054,7 @@ class PrefillTarget:
 
     # --------------------------------------------------------------- blocks ---
 
-    def _attention_block(self, x, i, L, proj_qkv, index_scratch, attn_out, pos3, pos, sp):
+    def _attention_block(self, x, i, L, proj_qkv, index_scratch, attn_out, pos3, pos, sp, capture):
         """One gated GQA layer plus its QSA index branch, at this rank's heads.
 
         Norm + rope run over all `T` rows; caches, selection and attention run in the break."""
@@ -4062,6 +4065,8 @@ class PrefillTarget:
             proj = cublas_mm(self._block_rows(x, sp), L.attn_in)
         gate = torch.split(proj, [core.qkv_width, core.q_width, core.index_scratch_width], 1)[1]
         _attention_rope(core, proj, index_scratch, L, pos3, pos)
+        if capture is not None:
+            capture.record_post_rope(i, proj)
         self._attention_break(proj, proj_qkv, index_scratch, attn_out, i)
         fused_sigmoid_mul_inplace(attn_out, gate, direct_launch=True)
         if self._overlap_reduce(sp):
@@ -5067,6 +5072,7 @@ class PrefillTarget:
         )
         pos3 = _copy_positions(position_ids)
         pos = pos3[0]
+        capture = getattr(attn_metadata, "query_capture", None)
 
         # The token embedding (replicated) with this step's vision rows spliced in.
         h = nn.functional.embedding(input_ids, core.w["embed"])
@@ -5118,7 +5124,7 @@ class PrefillTarget:
                 mixed, inject = _hc_mixer(core, normed, L.ahc_first, L.ahc_up, True)
             if core.is_attn[i]:
                 block_out = self._attention_block(
-                    mixed, i, L, proj_qkv, index_scratch, attn_out, pos3, pos, sp
+                    mixed, i, L, proj_qkv, index_scratch, attn_out, pos3, pos, sp, capture
                 )
             else:
                 block_out = self._gdn_block(mixed, i, L, gdn_out, sp)

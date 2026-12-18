@@ -6295,7 +6295,6 @@ def create_py_executor_resources(
                 compression_manager.query_window_spec,
                 model_engine,
                 capacity=max_num_sequences,
-                block_reuse=kv_cache_manager.enable_block_reuse,
                 is_disagg=is_disagg)
     resource_manager = ResourceManager(resources)
 

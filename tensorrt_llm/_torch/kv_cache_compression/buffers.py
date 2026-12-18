@@ -32,6 +32,10 @@ class CompressionBuffers:
             return torch.empty(size, dtype=dtype, device=self.device)
         return torch.full(size, fill, dtype=dtype, device=self.device)
 
+    def allocate_window(self, width: int, *shape: int, dtype: torch.dtype) -> _WindowBuffer:
+        """Give each request a fixed window with ordered access across streams."""
+        return _WindowBuffer(self.allocate(width, *shape, dtype=dtype))
+
     def batch_workspace(self, resident: torch.Tensor, count: int) -> torch.Tensor:
         """Keep the compiled single-request workspace intact during batch allocation."""
         if count > self.capacity:
@@ -39,7 +43,7 @@ class CompressionBuffers:
         return torch.empty(resident.numel() * count, dtype=resident.dtype, device=self.device)
 
 
-class RequestBuffer:
+class _WindowBuffer:
     """Reuse slot storage only after the previous writer or reader has finished."""
 
     def __init__(self, rows: torch.Tensor) -> None:

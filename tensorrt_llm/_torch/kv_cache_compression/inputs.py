@@ -8,12 +8,13 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 import torch
 
 from ..pyexecutor import device_copy
-from .buffers import CompressionBuffers, RequestBuffer
+from ..pyexecutor.ced_replay import encoder_replay_tokens
+from .buffers import CompressionBuffers
 
 if TYPE_CHECKING:
     from ..pyexecutor.llm_request import LlmRequest
@@ -26,7 +27,6 @@ class QueryWindowSpec:
 
     layers: tuple[int, ...]
     width: int
-    required: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -45,12 +45,21 @@ class SparseSelectionSpec:
     layers: tuple[int, ...]
     unit: Literal["token", "compressed_row", "block"]
     phase: Literal["context", "generation"]
-    required: bool = True
+    required: bool = False
 
     def availability(self) -> Literal["unavailable", "borrowed", "summary"]:
         if self.required:
             raise ValueError(f"No sparse selection provider for {self.phase} {self.unit} indices")
         return "unavailable"
+
+
+@runtime_checkable
+class QueryProvider(Protocol):
+    """Declare local prefill queries that can be published after RoPE and before absorption."""
+
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        """Map decoder layer IDs to local head count, head width and dtype."""
+        ...
 
 
 @dataclass(eq=False)
@@ -79,13 +88,25 @@ class QueryCapture:
     windows: QueryWindows
     spans: tuple[_Span, ...]
 
-    def record(self, layer: int, query: torch.Tensor, *, has_positions: bool) -> None:
-        """Copy the Q columns of packed [tokens, Q] or [tokens, Q+K+V] rows."""
+    def record_post_rope(self, layer: int, query: torch.Tensor) -> None:
+        """Read materialized Q or the leading Q columns of a packed projection."""
         buffer = self.windows.layers.get(layer)
-        if buffer is None:
+        if buffer is None or query.dtype != buffer.matrix.dtype:
             return
-        if not has_positions:
-            raise ValueError("Query capture requires post-RoPE positions")
+        # A packed projection can have trailing K/V, gate and index columns.
+        # A head view must describe the full main query, with no per-head padding.
+        if query.ndim == 3:
+            if query.shape[1:] != buffer.rows.shape[2:] or query.stride(1) != query.shape[2]:
+                return
+        elif query.ndim != 2 or query.shape[1] < buffer.matrix.shape[1]:
+            return
+        tail = self.spans[-1]
+        if (
+            query.stride(-1) != 1
+            or query.stride(0) < buffer.matrix.shape[1]
+            or query.shape[0] < tail.source + tail.count
+        ):
+            return
         with buffer.access() as stream:
             for span in self.spans:
                 window = span.window
@@ -113,9 +134,9 @@ class QueryWindows:
         geometry: dict[int, tuple[int, int, torch.dtype]],
     ) -> None:
         self.spec = spec
-        self.owners: list[_Window | None] = [None] * buffers.capacity
+        self.owners: list[_Window | None] = [None] * buffers.capacity if geometry else []
         self.layers = {
-            layer: RequestBuffer(buffers.allocate(spec.width, heads, dim, dtype=dtype))
+            layer: buffers.allocate_window(spec.width, heads, dim, dtype=dtype)
             for layer, (heads, dim, dtype) in geometry.items()
         }
 
@@ -126,60 +147,43 @@ class QueryWindows:
         model_engine: ModelEngine,
         *,
         capacity: int,
-        block_reuse: bool,
         is_disagg: bool,
     ) -> QueryWindows:
-        """Admit dense attention layers that expose their final Q after preprocessing."""
+        """Bind only requested layers with a declared source. Never change model dispatch."""
         from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 
-        from ..attention.attention import Attention
-        from ..attention.qk_norm_attention import QKNormRoPEAttention
-
-        if (
-            model_engine.mapping.world_size != 1
-            or block_reuse
-            or is_disagg
-            or model_engine.spec_config is not None
-        ):
-            raise ValueError(
-                "Query capture requires one rank without block reuse, disaggregation or speculative decoding"
-            )
         args = model_engine.llm_args
-        if (
-            args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
-            or args.torch_compile_config is not None
-        ):
-            raise ValueError("Query capture requires eager prefill")
-        geometry = {}
-        for module in model_engine.model.modules():
-            if not isinstance(module, Attention) or module.layer_idx not in spec.layers:
-                continue
-            layer = module.layer_idx
-            if layer in geometry:
-                raise ValueError(f"Ambiguous query capture layer {layer}")
-            if (
-                module.sparse_attn_hooks is not None
-                or module.rope_fusion
-                or module.rotary_emb is None
-                or type(module).forward is not Attention.forward
-                or (isinstance(module, QKNormRoPEAttention) and module.skip_rope)
-                or type(module).apply_rope
-                not in (Attention.apply_rope, QKNormRoPEAttention.apply_rope)
-                or type(module).preprocess_qkv
-                not in (Attention.preprocess_qkv, QKNormRoPEAttention.preprocess_qkv)
-            ):
-                raise ValueError(f"Layer {layer} does not expose dense post-RoPE Q")
-            geometry[layer] = module.num_heads, module.head_dim, module.qkv_proj.dtype
-        missing = set(spec.layers) - geometry.keys()
-        if missing:
-            raise ValueError(f"No standard attention for query capture layers {sorted(missing)}")
-        return cls(
-            spec,
-            CompressionBuffers(capacity, torch.device("cuda", torch.cuda.current_device())),
-            geometry,
+        mapping = model_engine.mapping
+        # Each rank observes its own rows and heads. No communication or replay is added.
+        eligible = (
+            mapping.cp_size == 1
+            and mapping.pp_size == 1
+            and not is_disagg
+            and model_engine.spec_config is None
+            and args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.DISABLED
+            and args.torch_compile_config is None
         )
+        geometry = {}
+        if eligible:
+            requested = set(spec.layers)
+            for module in model_engine.model.modules():
+                if not isinstance(module, QueryProvider):
+                    continue
+                for layer, layout in module.post_rope_query_layouts().items():
+                    if layer not in requested:
+                        continue
+                    if layer in geometry:
+                        # Never mix coverage from different producers for one logical layer.
+                        del geometry[layer]
+                        requested.remove(layer)
+                    else:
+                        geometry[layer] = layout
+        buffers = CompressionBuffers(capacity, torch.device("cuda"))
+        return cls(spec, buffers, geometry)
 
     def start(self, request: LlmRequest) -> None:
+        if not self.layers:
+            return
         slot = request.py_seq_slot
         if slot is None or not 0 <= slot < len(self.owners):
             raise ValueError("Invalid query capture slot")
@@ -211,14 +215,20 @@ class QueryWindows:
         self, requests: Sequence[LlmRequest], request_ids: Sequence[int], lengths: Sequence[int]
     ) -> QueryCapture | None:
         """Intersect each packed context chunk with its own prompt tail."""
+        if not self.layers:
+            return None
         spans = []
         offset = 0
         for index, request in enumerate(requests):
             count = lengths[index]
+            # Encoder replay can narrow the packed rows between layers.
+            if encoder_replay_tokens(request):
+                return None
             if request.py_request_id != request_ids[index] or count != request.context_chunk_size:
                 raise ValueError("Query plan does not match packed context rows")
             if not request.is_dummy:
                 window = self._owner(request)
+                # A reused prefix contributes no Q. Only computed rows count toward coverage.
                 begin = request.context_current_position
                 end = begin + count
                 if not 0 <= begin <= end <= window.end:
@@ -242,13 +252,14 @@ class QueryWindows:
 
     @contextmanager
     def query_window(self, request: LlmRequest, layer: int) -> Iterator[torch.Tensor | None]:
-        """Borrow [min(width, prompt length), local heads, head dim] on the current stream."""
+        """Borrow complete [tokens, local heads, head dim] rows, or yield None if unavailable."""
+        buffer = self.layers.get(layer)
+        if buffer is None:
+            yield None
+            return
         owner = self._owner(request)
-        buffer = self.layers[layer]
         width = min(self.spec.width, owner.end)
         if owner.coverage.get(layer, 0) != (1 << width) - 1:
-            if self.spec.required:
-                raise RuntimeError(f"Incomplete post-RoPE query window for layer {layer}")
             yield None
             return
         with buffer.access():

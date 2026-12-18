@@ -42,7 +42,10 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionMetadata,
+    publish_post_rope_query,
+)
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
@@ -317,6 +320,10 @@ class GptOssDefaultModelingV2(DecoderModel):
 
         self._prefill: "PrefillTarget | None" = None
         self._decode: "DecodeTarget | None" = None
+
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        d = self.dims
+        return dict.fromkeys(range(d.num_layers), (d.heads_q, d.head_dim, self.w["embed"].dtype))
 
     def post_load_weights(self) -> None:
         """Construct the two targets, now that the weights are real.
@@ -621,6 +628,7 @@ class PrefillTarget:
                 attention_factor=self._yarn_attn_factor,
                 is_qk_norm=False,
             )
+            publish_post_rope_query(attn_metadata, i, qkv)
             attn_out = thop_attention(
                 q=qkv,
                 output=attn_out,

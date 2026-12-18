@@ -44,6 +44,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     MLAParams,
     PositionalEmbeddingParams,
     PredefinedAttentionMask,
+    publish_post_rope_query,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
 from tensorrt_llm._torch.attention.backends.sparse.hooks import MLASparseHooks
@@ -1240,6 +1241,8 @@ class Glm52MLA(nn.Module):
 
             if self.llama_4_scaling:
                 q_ctx = self._attention_scaling(q_ctx, position_ids[..., :num_ctx_tokens])
+            if self.apply_rotary_emb:
+                publish_post_rope_query(attn_metadata, self.layer_idx, q_ctx)
 
             self.forward_context(
                 q_ctx,
@@ -1317,6 +1320,9 @@ class Glm52MLA(nn.Module):
                 first : first + self.num_context_heads
             ]
         return w_k, w_v
+
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        return {self.layer_idx: (self.num_context_heads, self.qk_head_dim, self.dtype)}
 
     def forward_context_default(
         self,
@@ -1417,6 +1423,7 @@ class Glm52MLA(nn.Module):
 
         # apply RoPE, append compressed_kv + k_pe to paged kv cache and assign q_pe to q
         trtllm_attention.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
+        publish_post_rope_query(attn_metadata, self.layer_idx, q)
 
         # copy full_compressed_kv and full_k_pe from paged kv cache
         full_compressed_kv, full_k_pe = trtllm_attention.load_paged_kv_cache_for_mla(
@@ -1496,6 +1503,7 @@ class Glm52MLA(nn.Module):
         # Match the FP8 KV path: fuse Q/K RoPE with the cache append, then
         # consume the rotated current K directly from latent_cache.
         trtllm_attention.append_fp4_mla_context_cache(q, latent_cache, attn_metadata)
+        publish_post_rope_query(attn_metadata, self.layer_idx, q)
         current_k_pe = latent_cache.reshape(
             -1,
             self.kv_lora_rank + self.qk_rope_head_dim,
@@ -1620,6 +1628,7 @@ class Glm52MLA(nn.Module):
         trtllm_attention = cast(TrtllmAttention, self.mha)
         # apply RoPE, append compressed_kv + k_pe to paged kv cache and assign q_pe to q
         trtllm_attention.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
+        publish_post_rope_query(attn_metadata, self.layer_idx, q)
 
         # determine the number of loop
         # currently we assume that the chunk size is the same as the max_num_tokens

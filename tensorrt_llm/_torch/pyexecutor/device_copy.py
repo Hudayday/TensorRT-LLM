@@ -1004,19 +1004,22 @@ def copy_rows(
     dst_start: int = 0,
     count: int | None = None,
 ) -> None:
-    """Copy leading columns of 2D rows on the current stream. The caller owns both lifetimes.
+    """Copy leading columns of packed or multi-head rows on the current stream. The caller owns both lifetimes.
 
     These copies have immediate readers. Flush earlier staged writes before issuing the DMA.
     """
-    if dst.ndim != 2 or src.ndim != 2:
-        raise ValueError(f"Expected two matrices at {site.key}")
+    if dst.ndim != 2 or src.ndim not in (2, 3):
+        raise ValueError(f"Expected matrix rows or token-major heads at {site.key}")
+    if src.ndim == 3 and src.stride(1) != src.shape[2]:
+        raise ValueError(f"Non-contiguous heads at {site.key}")
+    columns = src.shape[1] if src.ndim == 2 else src.shape[1] * src.shape[2]
     if count is None:
         count = src.shape[0]
     if (
         not dst.is_contiguous()
-        or src.stride(1) != 1
+        or src.stride(-1) != 1
         or src.stride(0) < dst.shape[1]
-        or src.shape[1] < dst.shape[1]
+        or columns < dst.shape[1]
         or dst.dtype != src.dtype
         or min(src_start, dst_start, count) < 0
         or src_start + count > src.shape[0]

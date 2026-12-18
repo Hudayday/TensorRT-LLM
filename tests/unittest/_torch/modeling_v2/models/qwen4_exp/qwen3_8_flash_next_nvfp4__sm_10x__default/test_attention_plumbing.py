@@ -99,6 +99,40 @@ def _dsp_core(one_rank: bool):
     return core, kv
 
 
+@pytest.mark.cpu_only
+def test_prefill_publishes_the_rotated_main_projection(monkeypatch) -> None:
+    core, _ = _dsp_core(one_rank=False)
+    core.attn_layers = [3]
+    assert M.Qwen4ExpDefaultModelingV2.post_rope_query_layouts(core) == {
+        3: (core.heads_q, _D, torch.bfloat16)
+    }
+    projection = _ids(4, core.attn_in_width)
+    index = _ids(4, core.index_scratch_width)
+    events = []
+
+    def rope(core, proj, scratch, *args):
+        proj[:, : core.q_width] += 10
+        scratch.fill_(-1)
+        events.append("rope")
+
+    def record(i, q):
+        assert i == 3 and q is projection
+        assert torch.equal(q[:, : core.q_width], _ids(4, core.q_width) + 10)
+        events.append("capture")
+
+    monkeypatch.setattr(M, "_dense_mm", lambda x, *args: x)
+    monkeypatch.setattr(M, "_attention_rope", rope)
+    monkeypatch.setattr(M, "eager_on_graph", lambda *a, **kw: events.append("attention"))
+    monkeypatch.setattr(M, "fused_sigmoid_mul_inplace", lambda *args: None)
+    target = SimpleNamespace(core=core, _attention_core=None)
+    layer = SimpleNamespace(attn_in=None, attn_in8=None, o=None, o8=None)
+    capture = SimpleNamespace(record_post_rope=record)
+    M.PrefillTarget._attention_block(
+        target, projection, 3, layer, None, index, _ids(4, core.q_width), None, None, capture
+    )
+    assert events == ["rope", "capture", "attention"]
+
+
 def _selection_stubs(monkeypatch, rows: int) -> None:
     """The index side of a step: no stores, zero scores, the selection left as allocated."""
     _stub(

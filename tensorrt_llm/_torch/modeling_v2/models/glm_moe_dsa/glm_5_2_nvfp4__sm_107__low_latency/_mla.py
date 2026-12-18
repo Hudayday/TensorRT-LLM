@@ -25,6 +25,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     MLAParams,
     PositionalEmbeddingParams,
     PredefinedAttentionMask,
+    publish_post_rope_query,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -659,6 +660,9 @@ class Glm52MLA(nn.Module):
             self._kvbproj_head_weights_cache = (w, w_k, w_v)
         return w_k, w_v
 
+    def post_rope_query_layouts(self) -> dict[int, tuple[int, int, torch.dtype]]:
+        return {self.layer_idx: (self.num_context_heads, self.qk_head_dim, self.dtype)}
+
     def forward_context_default(
         self,
         q: torch.Tensor,
@@ -743,6 +747,7 @@ class Glm52MLA(nn.Module):
 
         # apply RoPE, append compressed_kv + k_pe to paged kv cache and assign q_pe to q
         trtllm_attention.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
+        publish_post_rope_query(attn_metadata, self.layer_idx, q)
 
         # copy full_compressed_kv and full_k_pe from paged kv cache
         full_compressed_kv, full_k_pe = trtllm_attention.load_paged_kv_cache_for_mla(
@@ -811,6 +816,7 @@ class Glm52MLA(nn.Module):
         trtllm_attention = cast(TrtllmAttention, self.mha)
         # apply RoPE, append compressed_kv + k_pe to paged kv cache and assign q_pe to q
         trtllm_attention.mla_rope_append_paged_kv_assign_q(q, latent_cache, attn_metadata)
+        publish_post_rope_query(attn_metadata, self.layer_idx, q)
 
         # determine the number of loop
         # currently we assume that the chunk size is the same as the max_num_tokens

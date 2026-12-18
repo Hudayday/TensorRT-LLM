@@ -50,6 +50,7 @@ from ..attention.backends.interface import (
     PositionalEmbeddingParams,
     PredefinedAttentionMask,
     RopeParams,
+    publish_post_rope_query,
 )
 from ..distributed import AllReduce, AllReduceParams, allgather
 from ..model_config import ModelConfig
@@ -624,6 +625,8 @@ class Step3p7Attention(Attention):
         else:
             qkv = self.qkv_proj(hidden_states)
         q, k, v = self.apply_rope(qkv, None, None, position_ids)
+        if position_ids is not None:
+            publish_post_rope_query(attn_metadata, self.layer_idx, q)
         q, k, v = self.convert_qkv(q, k, v)
 
         attn_output = self.forward_impl(
