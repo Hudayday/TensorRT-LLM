@@ -97,8 +97,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
     budget: int
     _selection_width_capacity: int
     _score_scratch: torch.Tensor | None = None
-    _batch_workspace_attempts = 0
-    _batch_workspace_ooms = 0
     _host_indices: np.ndarray | None = None
     _compaction_done_event: torch.cuda.Event | None = None
     _union_tp_mapping: Mapping | None = None
@@ -127,11 +125,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
         if int(kv_cache_manager.max_batch_size) * (self.budget + max_tail_capacity) >= 2**31:
             raise ValueError("KV compaction offsets exceed the int32 range")
         self._global_layers = [int(layer) for layer in kv_cache_manager.pp_layers]
-        (
-            self._dense_layers,
-            self._swa_layers,
-            self._swa_window,
-        ) = self._resolve_attention_layers()
         self._initialize_eviction_state()
 
     def _resolve_attention_layers(self) -> tuple[list[int], list[int], int | None]:
@@ -140,6 +133,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def _initialize_eviction_state(self) -> None:
         """Bind both layouts before any selector captures cache pointers."""
         self._target_layout = self._create_kv_layout()
+        self._swa_window = self._target_layout["swa_window"]
         self._draft_layout = (
             self._create_kv_layout(draft=True) if self.has_independent_draft_kv_cache else None
         )
@@ -153,7 +147,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def _bind_selector(self, anchor_pool: torch.Tensor) -> None:
         """Pack fixed positions with the existing length upload."""
         self._allocate_round_metadata(host_indices=True)
-        self._bind_compaction()
+        self._bind_compaction(anchor_pool)
 
     def _allocate_round_metadata(self, *, host_indices: bool = False) -> None:
         """Bind six rows for lengths and offsets. Only host policies upload positions."""
@@ -212,32 +206,18 @@ class TokenEvictionManager(KVCacheCompressionManager):
             self._compaction_done_event.synchronize()
         super().shutdown()
 
-    def _bind_compaction(self) -> None:
-        dense_layer = self._target_layout["dense_layers"][0]
-        anchor_pool = self._target_layout["layer_pools"][dense_layer]
-        request_capacity = self.round_buffers.capacity
-        block_offsets_host, block_offsets_device = _allocate_block_offset_snapshot(
+    def _bind_compaction(self, anchor_pool: torch.Tensor) -> None:
+        capacity = self.round_buffers.capacity
+        self._block_offsets_host, self._block_offsets_device = _allocate_block_offset_snapshot(
             self.kv_cache_manager,
             anchor_pool,
-            request_capacity=request_capacity,
+            request_capacity=capacity,
             token_capacity=int(self.kv_cache_manager.max_seq_len) + self._protected_tail_capacity,
         )
-        draft_block_offsets_host = None
-        draft_block_offsets_device = None
-        if self._draft_layout is not None:
-            draft_anchor_pool = self._draft_layout["layer_pools"][0]
-            draft_block_offsets_host, draft_block_offsets_device = _allocate_block_offset_snapshot(
-                self.draft_kv_cache_manager,
-                draft_anchor_pool,
-                request_capacity=request_capacity,
-                token_capacity=int(self.draft_kv_cache_manager.max_seq_len)
-                + self._draft_protected_tail_capacity,
-            )
-
-        compaction_params = [
+        params = [
             build_compaction_params(
                 self._target_layout,
-                block_offsets=block_offsets_device,
+                block_offsets=self._block_offsets_device,
                 kept_ordinals=self._kept_ordinal_rows,
                 source_lengths=self._source_lengths_device,
                 dense_destination_bases=self._prompt_lengths_device,
@@ -247,11 +227,21 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 swa_destination_bases=self._swa_destination_bases,
             )
         ]
+        self._draft_block_offsets_host = self._draft_block_offsets_device = None
         if self._draft_layout is not None:
-            compaction_params.append(
+            self._draft_block_offsets_host, self._draft_block_offsets_device = (
+                _allocate_block_offset_snapshot(
+                    self.draft_kv_cache_manager,
+                    self._draft_layout["layer_pools"][0],
+                    request_capacity=capacity,
+                    token_capacity=int(self.draft_kv_cache_manager.max_seq_len)
+                    + self._draft_protected_tail_capacity,
+                )
+            )
+            params.append(
                 build_compaction_params(
                     self._draft_layout,
-                    block_offsets=draft_block_offsets_device,
+                    block_offsets=self._draft_block_offsets_device,
                     kept_ordinals=self._kept_ordinal_rows,
                     source_lengths=self._source_lengths_device,
                     dense_destination_bases=self._prompt_lengths_device,
@@ -259,12 +249,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                     protected_tail_capacity=self._draft_protected_tail_capacity,
                 )
             )
-
-        self._block_offsets_host = block_offsets_host
-        self._block_offsets_device = block_offsets_device
-        self._draft_block_offsets_host = draft_block_offsets_host
-        self._draft_block_offsets_device = draft_block_offsets_device
-        self._compaction_params = tuple(compaction_params)
+        self._compaction_params = tuple(params)
 
     def _create_kv_layout(self, *, draft: bool = False) -> dict[str, object]:
         """Resolve one manager-lifetime V2 pool layout."""
@@ -278,9 +263,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
             swa_window: int | None = None
         else:
             global_layers = self._global_layers
-            dense_layers = self._dense_layers
-            swa_layers = self._swa_layers
-            swa_window = self._swa_window
+            dense_layers, swa_layers, swa_window = self._resolve_attention_layers()
         layer_pools = [manager.get_buffers(layer, kv_layout="HND") for layer in global_layers]
         # Canonical pool IDs come from V2; its lookup errors are the precise ones.
         layer_offsets = manager.layer_offsets
@@ -413,11 +396,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
         if request_count <= 1 or self._union_tp_mapping is not None or self._score_scratch is None:
             return None
         # Only an allocation failure before scoring can use the serial fallback.
-        self._batch_workspace_attempts += 1
         try:
             return self.round_buffers.batch_workspace(self._score_scratch, request_count)
         except torch.OutOfMemoryError:
-            self._batch_workspace_ooms += 1
             logger.warning_once(
                 "Could not allocate batch score workspace. Use serial "
                 f"eviction for {request_count} requests "
@@ -427,26 +408,18 @@ class TokenEvictionManager(KVCacheCompressionManager):
             return None
 
     def _run_eviction(self, requests: list[_EvictionRequest]) -> None:
-        if self._host_indices is None and len(requests) > 1:
-            workspace = self._try_score_workspace(len(requests))
-            if workspace is None:
-                for item in requests:
-                    single = [item]
-                    self._execute_eviction_round(single)
-                    self._publish_eviction(single)
-                return
+        if self._host_indices is not None or len(requests) == 1:
+            self._execute_eviction_round(requests)
+        elif (workspace := self._try_score_workspace(len(requests))) is not None:
             self._execute_eviction_round(requests, score_workspace=workspace)
         else:
-            self._execute_eviction_round(requests)
+            # Publish each successful move before starting the next request.
+            for item in requests:
+                single = [item]
+                self._execute_eviction_round(single)
+                self._publish_eviction(single)
+            return
         self._publish_eviction(requests)
-
-    def _publish_eviction(self, eviction_requests: Sequence[_EvictionRequest]) -> None:
-        """Publish completed compactions before another cohort can fail."""
-        for item in eviction_requests:
-            evicted = item.source_length - int(item.request.py_prompt_len) - self.budget
-            # The manager's only channel to the runtime (feeds num_cached_tokens_per_seq).
-            item.request.py_num_compressed_tokens += evicted
-        self._resize_compacted_caches(eviction_requests)
 
     def _execute_eviction_round(
         self,
@@ -458,8 +431,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         manager = self.kv_cache_manager
         draft_manager = self.draft_kv_cache_manager
         stream = torch.cuda.current_stream(self._block_offsets_device.device)
-        # PyExecutor already joins its execution stream before the final
-        # compression resource update, so the round can use caller current.
+        # The caller orders cache writes on this stream before evict().
         try:
             self._staging_reuse_event.synchronize()
             request_ids = self._stage_request_metadata(eviction_requests)
@@ -568,7 +540,13 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 torch.cuda.current_stream(device_block_offsets.device).cuda_stream,
             )
 
-    def _resize_compacted_caches(self, eviction_requests: Sequence[_EvictionRequest]) -> None:
+    def _publish_eviction(self, eviction_requests: Sequence[_EvictionRequest]) -> None:
+        """Publish all completed moves before a cache resize or the next round can fail."""
+        for item in eviction_requests:
+            evicted = item.source_length - int(item.request.py_prompt_len) - self.budget
+            # The manager's only channel to the runtime (feeds num_cached_tokens_per_seq).
+            item.request.py_num_compressed_tokens += evicted
+
         for item in eviction_requests:
             target_capacity = (
                 int(item.request.py_prompt_len) + self.budget + item.target_tail_length

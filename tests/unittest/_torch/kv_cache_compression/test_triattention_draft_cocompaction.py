@@ -337,18 +337,17 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
                 torch.OutOfMemoryError,
                 RuntimeError("unexpected allocation error"),
             ],
-        ),
+        ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
         assert manager._try_score_workspace(2) is workspace
         assert manager._try_score_workspace(2) is workspace
         assert manager._try_score_workspace(2) is None
-        assert manager._batch_workspace_attempts == 3
-        assert manager._batch_workspace_ooms == 1
+        assert allocate.call_count == 3
         warning.assert_called_once()
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
             manager._try_score_workspace(2)
-    assert manager._batch_workspace_attempts == 4
-    assert manager._batch_workspace_ooms == 1
+    assert allocate.call_count == 4
+    warning.assert_called_once()

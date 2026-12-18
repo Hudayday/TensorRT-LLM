@@ -6305,7 +6305,7 @@ def create_py_executor_resources(
         windows = QueryWindows.bind(compression_manager.query_window_spec,
                                     model_engine,
                                     capacity=max_num_sequences)
-        if windows.layers:
+        if windows is not None:
             resource_manager.register_resource_manager(
                 ResourceManagerType.KV_CACHE_COMPRESSION_INPUTS, windows)
             compression_manager.query_windows = windows

@@ -533,8 +533,6 @@ def make_cute_buffers(
     manager.normalize_scores = normalize_scores
     manager.round_buffers = CompressionBuffers(max_requests, layer_pools[0].device)
     manager._selection_width_capacity = decode_width
-    manager._batch_workspace_attempts = 0
-    manager._batch_workspace_ooms = 0
     manager._phase_omega = omega
     manager.budget = keep_count
     manager._protected_tail_capacity = protected_tail_capacity
@@ -552,7 +550,7 @@ def make_cute_buffers(
     manager._allocate_round_metadata()
     manager._allocate_phase_buffers(int(q_real.shape[2]))
     manager._allocate_selection_buffers(tp_size=1)
-    manager._bind_compaction()
+    manager._bind_compaction(layer_pools[0])
     manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager
 

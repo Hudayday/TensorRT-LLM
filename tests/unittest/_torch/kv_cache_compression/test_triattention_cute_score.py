@@ -344,8 +344,6 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             optional = tri._try_score_workspace(2)
             assert optional is not None
             del optional
-    assert tri._batch_workspace_attempts == 2
-    assert tri._batch_workspace_ooms == 0
 
     with mock.patch.object(torch.cuda, "mem_get_info") as query:
         assert tri._try_score_workspace(1) is None
@@ -420,10 +418,6 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 tri.on_generation_step_end(batch)
             torch.cuda.synchronize()
             allocate.assert_called_once()
-            assert (
-                tri._batch_workspace_ooms
-                == ("union", "per_head", "per_layer_perhead").index(mode) + 1
-            )
             assert execute.call_count == 2
             assert [call.args[0][0].request for call in execute.call_args_list] == requests
             assert all(
