@@ -20,6 +20,7 @@ from transformers import PretrainedConfig
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
+from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManagerV2
 from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
     TurboQuantColdPageQuantizationCompression,
 )
@@ -29,7 +30,11 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal import kv_cache_compression as native_kvcc
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
-from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import (
+    ColdPageQuantizationCompressionConfig,
+    DeepSeekSparseAttentionConfig,
+    KvCacheConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     GPU_LEVEL,
@@ -295,6 +300,68 @@ def test_host_tier_round_trip(bits, skip_rope, max_nmse):
         )
         assert cold_bytes < hot_bytes / 2
         _assert_restored(provider, _read(manager, request), kv, max_nmse, ROPE_DIM * skip_rope)
+    finally:
+        manager.shutdown()
+
+
+def test_glm_dsa_migration_preserves_index_keys_without_observation() -> None:
+    config = PretrainedConfig(
+        num_hidden_layers=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        index_head_dim=128,
+        index_n_heads=32,
+        index_topk=64,
+    )
+    config.model_type = "glm_moe_dsa"
+    provider = TurboQuantColdPageQuantizationCompression(
+        ColdPageQuantizationCompressionConfig(quant="turboquant", skip_rope_quantization=True),
+        pretrained_config=config,
+    )
+    assert provider.query_window_spec is None and provider.sparse_selection_spec is None
+    manager = DSACacheManagerV2(
+        KvCacheConfig(
+            max_gpu_total_bytes=4 << 20, host_cache_size=16 << 20, enable_block_reuse=False
+        ),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=576,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=8192,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        dtype=DataType.BF16,
+        cold_page_codec_provider=provider,
+        pretrained_config=config,
+        sparse_attention_config=DeepSeekSparseAttentionConfig(
+            index_head_dim=128, index_n_heads=32, index_topk=64
+        ),
+    )
+    try:
+        request = _request(0, NUM_PAGES * TOKENS_PER_BLOCK)
+        assert manager.prepare_context(request)
+        assert manager.resize_context(request, request.prompt_len)
+        pages = _page_ids(manager, request, 0)
+        latent = manager.get_buffers(0)
+        index = manager.get_indexer_k_cache_buffers(0)
+        expected = torch.randn_like(latent[pages])
+        keys = torch.randint_like(index[pages], 0, 256)
+        latent[pages] = expected
+        index[pages] = keys
+        request.context_current_position = request.prompt_len
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk = [request]
+        manager.update_context_resources(batch)
+        torch.cuda.synchronize()
+        with _codec_spies(provider) as (encode, decode):
+            assert _offload(manager, request) == [0, NUM_PAGES]
+            _restore(manager, request)
+        assert _num_pages(encode) == _num_pages(decode) == NUM_PAGES
+        restored = _page_ids(manager, request, 0)
+        assert torch.equal(index[restored], keys)
+        assert torch.equal(latent[restored][..., 512:], expected[..., 512:])
+        assert 0 < _nmse(latent[restored][..., :512], expected[..., :512]) < 0.02
     finally:
         manager.shutdown()
 

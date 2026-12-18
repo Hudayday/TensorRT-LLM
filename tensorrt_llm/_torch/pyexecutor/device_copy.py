@@ -123,6 +123,7 @@ class CopySite(CopySiteEnum):
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     KVCC_METADATA = ("kvcc.metadata", Direction.H2D)
+    KVCC_QUERY = ("kvcc.query", Direction.D2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)

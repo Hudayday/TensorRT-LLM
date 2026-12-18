@@ -40,6 +40,7 @@ from ..modules.top_k import TopK, TopKImplementation
 from ..pyexecutor import device_copy
 from ..pyexecutor.llm_request import LlmRequestState
 from ..pyexecutor.resource_manager import KVCacheCompressionManager
+from .buffers import CompressionBuffers
 from .compaction import build_compaction_params, compact
 from .selection import fold_union_ranks, settle_ties
 
@@ -117,12 +118,11 @@ class EvictionManager(KVCacheCompressionManager):
                 + int(draft_kv_cache_manager._kv_reserve_draft_tokens)
                 + 1
             )
-        self._request_capacity = int(kv_cache_manager.max_batch_size)
         max_tail_capacity = max(
             self._protected_tail_capacity,
             self._draft_protected_tail_capacity,
         )
-        if self._request_capacity * (self.budget + max_tail_capacity) >= 2**31:
+        if int(kv_cache_manager.max_batch_size) * (self.budget + max_tail_capacity) >= 2**31:
             raise ValueError("KV compaction offsets exceed the int32 range")
         self._global_layers = [int(layer) for layer in kv_cache_manager.pp_layers]
         (
@@ -143,16 +143,20 @@ class EvictionManager(KVCacheCompressionManager):
         )
         dense_layer = self._target_layout["dense_layers"][0]
         anchor_pool = self._target_layout["layer_pools"][dense_layer]
+        self.round_buffers = CompressionBuffers(
+            int(self.kv_cache_manager.max_batch_size), anchor_pool.device
+        )
         self._bind_selector(anchor_pool)
 
     def _bind_selector(self, anchor_pool: torch.Tensor) -> None:
         """Pack fixed positions with the existing length upload."""
-        self._allocate_round_metadata(anchor_pool.device, host_indices=True)
+        self._allocate_round_metadata(host_indices=True)
         self._bind_compaction()
 
-    def _allocate_round_metadata(self, device: torch.device, *, host_indices: bool = False) -> None:
+    def _allocate_round_metadata(self, *, host_indices: bool = False) -> None:
         """Bind six rows for lengths and offsets. Only host policies upload positions."""
-        request_capacity = self._request_capacity
+        device = self.round_buffers.device
+        request_capacity = self.round_buffers.capacity
         row_count = 6
         if host_indices:
             row_count += self.budget + int(self._swa_window is not None)
@@ -192,7 +196,7 @@ class EvictionManager(KVCacheCompressionManager):
             if self._swa_window is not None:
                 self._swa_destination_bases = self._request_metadata_device[-1, :request_capacity]
         elif self._swa_window is not None:
-            self._swa_destination_bases = torch.empty_like(self._prompt_lengths_device)
+            self._swa_destination_bases = self.round_buffers.allocate(dtype=torch.int32)
         self._swa_rebase_delta = (
             self.budget - self._swa_window if self._swa_window is not None else 0
         )
@@ -209,7 +213,7 @@ class EvictionManager(KVCacheCompressionManager):
     def _bind_compaction(self) -> None:
         dense_layer = self._target_layout["dense_layers"][0]
         anchor_pool = self._target_layout["layer_pools"][dense_layer]
-        request_capacity = self._request_capacity
+        request_capacity = self.round_buffers.capacity
         block_offsets_host, block_offsets_device = _allocate_block_offset_snapshot(
             self.kv_cache_manager,
             anchor_pool,
@@ -574,19 +578,27 @@ class TopKEvictionManager(EvictionManager):
 
     _selection_width_capacity: int
 
-    def _bind_top_k(self, device: torch.device, rows_per_request: int, tp_size: int) -> None:
+    def _bind_top_k(self, rows_per_request: int, tp_size: int) -> None:
         self._selection_rows_per_request = rows_per_request
         width = self._selection_width_capacity
-        rows = self._request_capacity * rows_per_request
-        if max(rows, tp_size * self._request_capacity) * width >= 2**31:
+        buffers = self.round_buffers
+        if max(rows_per_request, tp_size) * buffers.capacity * width >= 2**31:
             raise ValueError("Selection rectangle overflows 32-bit indexing")
         self._selection_top_k = TopK(
             self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
         )
-        self._selection_scores_rows = torch.empty((rows, width), dtype=torch.float32, device=device)
-        self._selection_row_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
-        self._provisional_rows = torch.zeros((rows, self.budget), dtype=torch.int32, device=device)
-        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
+        self._selection_scores_rows = buffers.allocate(
+            width, dtype=torch.float32, rows_per_request=rows_per_request
+        )
+        self._selection_row_lengths = buffers.allocate(
+            dtype=torch.int32, rows_per_request=rows_per_request, fill=width
+        )
+        self._provisional_rows = buffers.allocate(
+            self.budget, dtype=torch.int32, rows_per_request=rows_per_request, fill=0
+        )
+        self._kept_ordinal_rows = buffers.allocate(
+            self.budget, dtype=torch.int32, rows_per_request=rows_per_request
+        )
 
     def _run_eviction(self, eviction_requests: list[_EvictionRequest]) -> None:
         score_workspace = self._try_score_workspace(len(eviction_requests))

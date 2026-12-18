@@ -271,23 +271,16 @@ class TriAttentionCompressionManager(TopKEvictionManager):
 
     def _allocate_score_workspace(self, request_count: int) -> Optional[torch.Tensor]:
         """Acquire batch scratch without releasing the resident fallback."""
-        if request_count > self._request_capacity:
-            raise ValueError("TriAttention eviction cohort exceeds batch capacity")
-        device = self._score_scratch.device
-        elements = self._score_scratch.numel() * request_count
-        # Let the caching allocator reuse reserved blocks and retry allocation.
-        # Driver free memory excludes those blocks and cannot predict whether
-        # this optional allocation fits. Only allocation OOM is recoverable;
-        # no scoring or KV mutation has started here.
+        # Only an allocation failure before scoring can use the serial fallback.
         self._batch_workspace_attempts += 1
         try:
-            return torch.empty(elements, dtype=torch.float32, device=device)
+            return self.round_buffers.batch_workspace(self._score_scratch, request_count)
         except torch.OutOfMemoryError:
             self._batch_workspace_ooms += 1
             logger.warning_once(
                 "TriAttention batch score workspace allocation failed; using serial "
                 f"eviction for {request_count} requests "
-                f"(required bytes: {elements * self._score_scratch.element_size()})",
+                f"(required bytes: {self._score_scratch.nbytes * request_count})",
                 key="triattention_batch_workspace_oom",
             )
             return None
@@ -371,9 +364,9 @@ class TriAttentionCompressionManager(TopKEvictionManager):
         self._num_layers = len(self._target_layout["dense_layers"])
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
-        self._allocate_round_metadata(device)
-        self._allocate_phase_buffers(device, num_freqs)
-        self._allocate_selection_buffers(device, tp_size=tp_size)
+        self._allocate_round_metadata()
+        self._allocate_phase_buffers(num_freqs)
+        self._allocate_selection_buffers(tp_size=tp_size)
         self._bind_compaction()
         self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
@@ -400,31 +393,23 @@ class TriAttentionCompressionManager(TopKEvictionManager):
         compact(self._compaction_params, 1)
         torch.cuda.current_stream(self._score_scratch.device).synchronize()
 
-    def _allocate_phase_buffers(self, device: torch.device, num_freqs: int) -> None:
-        self._mean_cos = torch.empty(
-            (self._request_capacity, num_freqs), dtype=torch.float32, device=device
-        )
-        self._mean_sin = torch.empty_like(self._mean_cos)
+    def _allocate_phase_buffers(self, num_freqs: int) -> None:
+        self._mean_cos = self.round_buffers.allocate(num_freqs, dtype=torch.float32)
+        self._mean_sin = self.round_buffers.allocate(num_freqs, dtype=torch.float32)
 
-    def _allocate_selection_buffers(self, device: torch.device, *, tp_size: int) -> None:
+    def _allocate_selection_buffers(self, *, tp_size: int) -> None:
         if self.eviction_mode == "union":
-            self._bind_top_k(device, 1, tp_size)
+            self._bind_top_k(1, tp_size)
             self._decode_lengths_device = self._selection_row_lengths
             return
         layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
-        self._bind_top_k(device, self._num_kv_heads * layers, 1)
-        self._decode_lengths_device = torch.full(
-            (self._request_capacity,),
-            self._selection_width_capacity,
-            dtype=torch.int32,
-            device=device,
+        self._bind_top_k(self._num_kv_heads * layers, 1)
+        self._decode_lengths_device = self.round_buffers.allocate(
+            dtype=torch.int32, fill=self._selection_width_capacity
         )
-        self._row_mean = torch.empty(
-            (self._request_capacity, self._num_layers, self._num_q_heads, 1),
-            dtype=torch.float32,
-            device=device,
-        )
-        self._row_inv_std = torch.empty_like(self._row_mean)
+        shape = (self._num_layers, self._num_q_heads, 1)
+        self._row_mean = self.round_buffers.allocate(*shape, dtype=torch.float32)
+        self._row_inv_std = self.round_buffers.allocate(*shape, dtype=torch.float32)
 
     def _build_score_runtime(
         self,

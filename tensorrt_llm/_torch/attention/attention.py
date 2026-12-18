@@ -1367,6 +1367,11 @@ class Attention(nn.Module):
         q, k, v, gate, kv_append = self.preprocess_qkv(
             qkv, position_ids, attn_metadata if self.use_gqa_decode_fmha
             and not self._use_custom_inplace_op(attn_metadata) else None)
+        capture = attn_metadata.query_capture
+        if capture is not None:
+            capture.record(self.layer_idx,
+                           q,
+                           has_positions=position_ids is not None)
         q, k, v = self.convert_qkv(q, k, v)
 
         if attention_sinks is not None:

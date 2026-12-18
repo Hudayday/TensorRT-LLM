@@ -13,6 +13,8 @@ from unittest import mock
 
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
+
 
 def encode_block_offsets(page_ids: torch.Tensor) -> torch.Tensor:
     """Native V2 [pool, request, K/V, block] layout: K = 2*page, V = K+1."""
@@ -228,7 +230,6 @@ def make_bare_staging(device, *, max_requests, staged_blocks_per_seq):
     staging = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     staging.kv_cache_manager = None
     staging.draft_kv_cache_manager = None
-    staging._request_capacity = max_requests
     staging.budget = 4
     staging._swa_window = None
     staging._draft_protected_tail_capacity = 0
@@ -516,6 +517,7 @@ def make_cute_buffers(
     manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     manager.kv_cache_manager = SimpleNamespace(
         max_seq_len=requested_tokens,
+        max_batch_size=max_requests,
         num_pools=max(layer_pool_ids) + 1,
         tokens_per_block=tokens_per_block,
         max_blocks_per_seq=source_blocks,
@@ -527,7 +529,7 @@ def make_cute_buffers(
     manager._draft_protected_tail_capacity = 0
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
-    manager._request_capacity = max_requests
+    manager.round_buffers = CompressionBuffers(max_requests, layer_pools[0].device)
     manager._selection_width_capacity = decode_width
     manager._batch_workspace_attempts = 0
     manager._batch_workspace_ooms = 0
@@ -545,10 +547,9 @@ def make_cute_buffers(
     manager._num_kv_heads = int(layer_pools[0].shape[2])
     manager._union_tp_mapping = None
     manager._swa_window = None
-    device = layer_pools[0].device
-    manager._allocate_round_metadata(device)
-    manager._allocate_phase_buffers(device, int(q_real.shape[2]))
-    manager._allocate_selection_buffers(device, tp_size=1)
+    manager._allocate_round_metadata()
+    manager._allocate_phase_buffers(int(q_real.shape[2]))
+    manager._allocate_selection_buffers(tp_size=1)
     manager._bind_compaction()
     manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager

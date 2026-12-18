@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -27,7 +28,6 @@ def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
     event = mock.Mock()
     host = torch.zeros(6, 9, dtype=torch.int32)
     tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    tri._request_capacity = 8
     tri.budget = 4
     tri._swa_window = None
     tri._draft_protected_tail_capacity = 1
@@ -320,7 +320,7 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import logger
 
     manager = _make_triattention()
-    manager._request_capacity = 2
+    manager.round_buffers = CompressionBuffers(2, torch.device("cpu"))
     manager._union_tp_mapping = None
     manager._score_scratch = torch.empty(16, dtype=torch.float32)
     workspace = torch.empty(32, dtype=torch.float32)

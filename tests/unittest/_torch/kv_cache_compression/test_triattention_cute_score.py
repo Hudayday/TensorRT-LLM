@@ -352,7 +352,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         with mock.patch.object(tri, "_union_tp_mapping", object()):
             assert tri._try_score_workspace(2) is None
         with pytest.raises(ValueError, match="batch capacity"):
-            tri._try_score_workspace(tri._request_capacity + 1)
+            tri._try_score_workspace(tri.round_buffers.capacity + 1)
         query.assert_not_called()
 
     # Exercise allocation failure through the scheduling entry point, including
