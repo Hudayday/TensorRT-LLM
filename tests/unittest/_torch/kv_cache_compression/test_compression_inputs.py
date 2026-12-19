@@ -456,7 +456,13 @@ def test_producer_declares_a_source_and_detaches_on_shutdown(host_copies):
             return q
 
     layer, req = Decoder(), _request(0, 2, 0, 2)
+    # The declared producer owns layer 1, including when it declines capture.
+    layer.attention = _attention()
+    with patch.object(layer, "compression_query_source", return_value=None):
+        assert _bind_cpu(layer) is None
+    assert _bind_cpu(torch.nn.ModuleList([layer, Decoder()])) is None
     windows = _bind_cpu(layer)
+    assert "preprocess_qkv" not in vars(layer.attention)
     q = torch.arange(8, dtype=torch.float32).reshape(2, 4)
     with _forward(_prepare(windows, req)):
         assert layer(q) is q

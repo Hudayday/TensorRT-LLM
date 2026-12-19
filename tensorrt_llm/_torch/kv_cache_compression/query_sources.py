@@ -10,16 +10,44 @@ from typing import NamedTuple
 
 import torch
 
-from ..attention.attention import Attention
 from ..attention.backends.interface import AttentionInputType
 
 
 class QuerySource(NamedTuple):
-    """A layer can declare its local (heads, head_dim, dtype) and subscription in compression_query_source()."""
+    """A producer declares (local heads, head dimension, dtype) and how to subscribe to Q."""
 
     geometry: tuple[int, int, torch.dtype]
     subscribe: Callable[[ExitStack, Callable[[torch.Tensor], None]], None]
     unit_fp8: bool = False
+
+
+def query_sources(model: torch.nn.Module, layers: tuple[int, ...]) -> dict[int, QuerySource]:
+    """Resolve each requested layer once. A producer can explicitly decline by returning None."""
+    candidates = {i: [] for i in layers}
+    for module in model.modules():
+        index = getattr(module, "layer_idx", None)
+        if index is None:
+            layer = getattr(module, "layer", None)
+            index = layer if isinstance(layer, int) else getattr(layer, "layer_idx", None)
+        if isinstance(index, int) and index in candidates:
+            candidates[index].append(module)
+
+    sources = {}
+    for index, modules in candidates.items():
+        # A producer may wrap native attention or own a plain Python prefill target.
+        owners = [
+            declare
+            for m in modules
+            if (declare := getattr(m, "compression_query_source", None)) is not None
+        ]
+        if owners:
+            if len(owners) == 1 and (source := owners[0]()) is not None:
+                sources[index] = source
+            continue
+        matches = [source for m in modules if (source := _native_source(m)) is not None]
+        if len(matches) == 1:
+            sources[index] = matches[0]
+    return sources
 
 
 def _observe(owner, name, select, stack, record, *, before=False):
@@ -107,6 +135,8 @@ def _subscribe_mla(layer, stack, record):
 
 def _native_source(layer) -> QuerySource | None:
     """Use existing outputs without changing model code or importing Modeling V2 targets."""
+    from ..attention.attention import Attention
+
     if isinstance(layer, Attention):
         if (
             not layer.register_to_config
@@ -145,19 +175,3 @@ def _native_source(layer) -> QuerySource | None:
     if hasattr(layer, "forward_absorption_context"):
         return QuerySource(geometry, partial(_subscribe_mla, layer))
     return None
-
-
-def query_sources(model, layers) -> dict[int, QuerySource]:
-    """Skip a layer number if two modules claim it."""
-    candidates = {i: [] for i in layers}
-    for module in model.modules():
-        index = getattr(module, "layer_idx", None)
-        if index is None:
-            layer = getattr(module, "layer", None)
-            index = layer if isinstance(layer, int) else getattr(layer, "layer_idx", None)
-        if isinstance(index, int) and index in candidates:
-            declare = getattr(module, "compression_query_source", None)
-            source = declare() if declare else _native_source(module)
-            if source is not None:
-                candidates[index].append(source)
-    return {i: sources[0] for i, sources in candidates.items() if len(sources) == 1}
