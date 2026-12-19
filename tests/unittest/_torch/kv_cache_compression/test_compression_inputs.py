@@ -94,14 +94,14 @@ def _forward(metadata):
 def host_copies() -> Iterator[Mock]:
     """Emulate the pitched DMA on CPU. CUDA cases use the real copy."""
 
-    def copy(dst, src, stream, *, src_start, dst_start, count):
+    def copy(site, dst, src, stream, *, src_start, dst_start, count):
+        assert site == device_copy.CopySite.KVCC_QUERY
         rows = dst.view(torch.uint8).numpy().reshape(len(dst), -1)
         source = src.view(torch.uint8).numpy().reshape(len(src), -1)
         rows[dst_start : dst_start + count] = source[src_start : src_start + count, : rows.shape[1]]
-
         return True
 
-    with patch.object(device_copy, "copy_query_rows", side_effect=copy) as copies:
+    with patch.object(device_copy, "copy_rows", side_effect=copy) as copies:
         yield copies
 
 
@@ -136,25 +136,23 @@ def test_cross_chunk_query_uses_packed_rows_and_only_query_columns(host_copies):
 def test_one_row_replay_and_cancellation_invalidate_old_plans():
     windows = _windows()
     manager = ResourceManager({INPUTS: windows})
-    first, second = _request(0, 5, 0, 4), _request(0, 1, 0, 1)
-    md = _prepare(manager, first)
-    assert not windows._plan(md)
-    first.context_current_position, first.context_chunk_size = 4, 1
-    spans = windows._plan(_packed(first))
+    first, second = _request(0, 5, 4, 1), _request(0, 1, 0, 1)
     query = torch.arange(4, dtype=torch.float32).reshape(1, 4)
-    windows._copy(3, query, spans)
-    with windows.query_window(first, 3) as rows:
-        address = rows.data_ptr()
-        assert torch.equal(rows.flatten(1), query)
-        with pytest.raises(RuntimeError, match="already in use"):
-            windows._copy(3, query, spans)
+    with _forward(_prepare(manager, first)):
+        windows.record(3, query)
+        with windows.query_window(first, 3) as rows:
+            address = rows.data_ptr()
+            assert torch.equal(rows.flatten(1), query)
+            with windows._access(1), pytest.raises(RuntimeError, match="already in use"):
+                windows.record(3, query)
     first.prompt_len, first.context_current_position, first.context_chunk_size = 6, 0, 5
-    assert not windows._plan(_prepare(manager, first))
-    _check(windows, first, None, 3)
-    with pytest.raises(RuntimeError, match="Stale"):
-        windows._copy(3, query, spans)
-    manager.free_resources(first)
-    windows._copy(3, query + 1, windows._plan(_prepare(manager, second)))
+    with _forward(_prepare(manager, first)):
+        windows.record(3, query)
+        _check(windows, first, None, 3)
+        manager.free_resources(first)
+        windows.record(3, query)
+    with _forward(_prepare(manager, second)):
+        windows.record(3, query + 1)
     with pytest.raises(RuntimeError, match="does not belong"):
         _check(windows, first, None, 3)
     with windows.query_window(second, 3) as rows:
@@ -169,18 +167,20 @@ def test_reused_prefix_contributes_only_computed_rows():
     full, partial = _request(0, 10, 8, 2), _request(1, 10, 9, 1)
     md = _prepare(windows, partial, full)
     query = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    windows._copy(3, query, windows._plan(md))
+    with _forward(md):
+        windows.record(3, query)
     _check(windows, full, query[1:], 3)
     _check(windows, partial, None, 3)
     full.py_ced_replay = EncoderReplay(request_id=0, cache_identity=0, global_end=8, start=6)
-    assert windows._plan(md) is None
+    with _forward(_prepare(windows, partial, full)):
+        windows.record(3, query)
+    _check(windows, full, None, 3)
 
 
 @pytest.mark.cpu_only
 def test_mismatched_dtype_skips_capture_but_invalid_rows_fail():
     windows, req = _windows(), _request(0, 1, 0, 1)
     md = _prepare(windows, req)
-    spans = windows._plan(md)
     for q in (
         torch.zeros(1, 4, dtype=torch.float16),
         torch.zeros(1, 3),
@@ -188,14 +188,16 @@ def test_mismatched_dtype_skips_capture_but_invalid_rows_fail():
         torch.zeros(1, 8)[:, ::2],
         torch.zeros(0, 4),
     ):
-        windows._copy(3, q, spans)
+        with _forward(md):
+            windows.record(3, q)
     _check(windows, req, None, 3)
+    md = _prepare(windows, req)
     md.prompt_lens[0] = 2
-    with pytest.raises(ValueError, match="packed"):
-        windows._plan(md)
+    with _forward(md), pytest.raises(ValueError, match="packed"):
+        windows.record(3, torch.zeros(1, 4))
     req.context_chunk_size = 2
-    with pytest.raises(ValueError, match="outside"):
-        windows._plan(md)
+    with _forward(md), pytest.raises(ValueError, match="outside"):
+        windows.record(3, torch.zeros(1, 4))
 
 
 def _attention():
@@ -264,19 +266,14 @@ def test_missing_provider_and_ineligible_engine_have_no_storage():
 
 
 @pytest.mark.cpu_only
-def test_layers_can_be_borrowed_independently():
-    windows = _windows()
-    with (
-        windows._access(1),
-        windows._access(3),
-        pytest.raises(RuntimeError, match="already in use"),
-    ):
-        with windows._access(1):
-            pytest.fail("Cannot borrow the same allocation twice")
-    windows.shutdown()
-
-
-def _check_no_capture(key, batch, overlap):
+@pytest.mark.parametrize("overlap, replay", [(True, False), (False, False), (True, True)])
+def test_disabled_capture_does_not_touch_decoder_resources(overlap, replay):
+    batch = ScheduledRequests()
+    key = KeyType(batch_size=1, draft_len=0) if replay else None
+    if replay:
+        batch.generation_requests = [_make_request_stub(1)]
+    else:
+        batch.context_requests_last_chunk = [_make_request_stub(0)]
     runner, graph, resources, _, outputs = _make_decoder_runner(
         key, disable_overlap_scheduler=not overlap
     )
@@ -286,23 +283,8 @@ def _check_no_capture(key, batch, overlap):
     assert all(
         c.args[0] not in (INPUTS, POLICY) for c in resources.get_resource_manager.call_args_list
     )
-    return graph
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("overlap", [True, False])
-def test_disabled_capture_leaves_eager_prefill_alone(overlap):
-    batch = ScheduledRequests()
-    batch.context_requests_last_chunk = [_make_request_stub(0)]
-    _check_no_capture(None, batch, overlap)
-
-
-@pytest.mark.cpu_only
-def test_decode_graph_replay_does_not_request_queries():
-    batch = ScheduledRequests()
-    batch.generation_requests = [_make_request_stub(1)]
-    graph = _check_no_capture(KeyType(batch_size=1, draft_len=0), batch, True)
-    graph.replay.assert_called_once()
+    if replay:
+        graph.replay.assert_called_once()
 
 
 @pytest.mark.cpu_only
@@ -400,13 +382,13 @@ def test_pitched_query_capture_dispatches_no_torch_ops():
     assert set(windows._storage) == {(1, torch.float32)}
     req = _request(1, 4, 0, 4)
     packed = torch.arange(48, device="cuda", dtype=torch.float32).reshape(4, 12)
-    with _forward(_prepare(windows, req)):
-        for query in (packed, packed[:, :6].view(4, 2, 3)):
+    for query in (packed, (packed + 1)[:, :6].view(4, 2, 3), packed[:, :6].contiguous()):
+        with _forward(_prepare(windows, req)):
             with NoTorchOps():
                 windows.record(1, query)
                 with windows.query_window(req, 1) as rows:
                     assert rows.shape == (3, 2, 3)
-            _check(windows, req, packed[1:, :6])
+            _check(windows, req, query.flatten(1)[1:, :6])
     _check(windows, req, None, 3)
     windows.shutdown()
 
@@ -417,9 +399,8 @@ def test_query_slot_orders_cross_stream_consumption_and_reuse():
     copies = []
     for value in (1, 2):
         req = _request(0, 1, 0, 1)
-        spans = windows._plan(_prepare(windows, req))
-        with torch.cuda.stream(writer):
-            windows._copy(3, torch.full((1, 4), float(value), device="cuda"), spans)
+        with torch.cuda.stream(writer), _forward(_prepare(windows, req)):
+            windows.record(3, torch.full((1, 4), float(value), device="cuda"))
         with torch.cuda.stream(reader), windows.query_window(req, 3) as rows:
             if value == 1:
                 torch.cuda._sleep(1_000_000)

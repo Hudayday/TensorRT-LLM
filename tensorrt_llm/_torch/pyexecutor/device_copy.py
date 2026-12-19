@@ -994,7 +994,8 @@ def upload(
     return dst
 
 
-def copy_query_rows(
+def copy_rows(
+    site: CopySiteEnum,
     dst: torch.Tensor,
     src: torch.Tensor,
     stream: torch.cuda.Stream,
@@ -1003,20 +1004,23 @@ def copy_query_rows(
     dst_start: int,
     count: int,
 ) -> bool:
-    """Read the Q columns before attention can reuse the projection. Skip incompatible layouts."""
-    site = CopySite.KVCC_QUERY
-    if src.ndim not in (2, 3) or src.device != dst.device or src.dtype != dst.dtype:
+    """Eager D2D copy. Accept matching rows or the leading columns of a pitched matrix."""
+    if src.device != dst.device or src.dtype != dst.dtype or src.ndim < 2:
         return False
     width = math.prod(dst.shape[1:])
-    if src.stride(-1) != 1 or src.stride(0) < width or src_start + count > src.shape[0]:
+    if src.stride(0) < width or src.stride(-1) != 1 or src_start + count > len(src):
         return False
     if src.ndim == 2 and src.shape[1] < width:
         return False
-    if src.ndim == 3 and (src.shape[1:] != dst.shape[1:] or src.stride(1) != src.shape[2]):
+    if src.ndim > 2 and (src.shape[1:] != dst.shape[1:] or src.stride()[1:] != dst.stride()[1:]):
         return False
-    if not dst.is_cuda or dst.device != stream.device or not dst.is_contiguous():
-        raise ValueError(f"Invalid row destination at {site.key}")
-    if min(src_start, dst_start, count) < 0 or dst_start + count > dst.shape[0]:
+    if site.direction != Direction.D2D or not dst.is_cuda or dst.device != stream.device:
+        raise ValueError(f"Invalid device copy at {site.key}")
+    if (
+        not dst.is_contiguous()
+        or min(src_start, dst_start, count) < 0
+        or dst_start + count > len(dst)
+    ):
         raise ValueError(f"Invalid row range at {site.key}")
     if (copier := current()) is not None:
         copier._land_staged()
@@ -1025,7 +1029,7 @@ def copy_query_rows(
     out = dst.data_ptr() + dst_start * width
     start = src.data_ptr() + src_start * pitch
     direction = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
-    if pitch == width:
+    if pitch == width or count == 1:
         CUASSERT(cudart.cudaMemcpyAsync(out, start, count * width, direction, stream.cuda_stream))
     else:
         CUASSERT(

@@ -33,11 +33,8 @@ class QueryWindowSpec:
     width: int
 
     def __post_init__(self) -> None:
-        if (
-            self.width <= 0
-            or min(self.layers, default=-1) < 0
-            or len(set(self.layers)) != len(self.layers)
-        ):
+        layers = set(self.layers)
+        if self.width <= 0 or min(layers, default=-1) < 0 or len(layers) != len(self.layers):
             raise ValueError("Query capture needs a positive width and distinct layers")
 
 
@@ -140,7 +137,7 @@ class QueryWindows(BaseResourceManager):
             raise RuntimeError("Query window does not belong to this request or prefill")
         return window
 
-    def _plan(self, md):
+    def _prompt_spans(self, md):
         """Map the decoder's final packed order to prompt tails once per batch."""
         ids, lengths, n = md.request_ids, md.prompt_lens, md.num_contexts
         if not ids or not lengths or n != len(self._batch) or min(len(ids), len(lengths)) < n:
@@ -162,41 +159,38 @@ class QueryWindows(BaseResourceManager):
             if not 0 <= begin <= end <= window.end:
                 raise ValueError("Context rows outside the query window's prompt")
             first = max(0, window.end - self.width)
-            length = end - max(begin, first)
+            length = min(count, end - first)
             if length > 0:
-                spans.append((window, offset - length, end - first - length, length))
+                spans.append((window, offset - length, max(0, begin - first), length))
         return spans
 
     def record(self, layer: int, query: torch.Tensor) -> None:
         """Copy only Q rows that the native forward already produced."""
         if not self._batch:
             return
-        attrs = get_model_extra_attrs()
-        ref = attrs.get("attention_metadata") if attrs else None
-        md = ref() if ref is not None else None
+        ref = (get_model_extra_attrs() or {}).get("attention_metadata")
+        md = ref() if ref else None
         if md is None or md.is_cuda_graph or not md.num_contexts:
             return
-        if query.is_cuda and torch.cuda.is_current_stream_capturing():
+        key = layer, query.dtype
+        if key not in self._storage or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
             return
         if self._spans is None:
-            self._spans = self._plan(md)
-        if self._spans:
-            self._copy(layer, query, self._spans)
-
-    def _copy(self, layer, query, spans):
-        _, last, _, length = spans[-1]
-        if query.ndim not in (2, 3) or query.shape[0] < last + length:
+            self._spans = self._prompt_spans(md)
+        if not self._spans:
             return
+
+        _, last, _, count = self._spans[-1]
+        if query.ndim not in (2, 3) or len(query) < last + count:
+            return
+        site = device_copy.CopySite.KVCC_QUERY
         with self._access(layer) as stream:
-            for window, src, dst, count in spans:
-                if self._owner(window.request) is not window:
-                    raise RuntimeError("Stale query capture plan")
-                rows = window.views.get((layer, query.dtype))
-                previous, filled = window.written.get(layer, (rows, 0))
-                if rows is None or previous is not rows or filled != dst:
+            for window, src, dst, count in self._spans:
+                rows, filled = window.written.get(layer, (window.views[key], 0))
+                if rows.dtype != query.dtype or filled != dst:
                     continue
-                if device_copy.copy_query_rows(
-                    rows, query, stream, src_start=src, dst_start=dst, count=count
+                if device_copy.copy_rows(
+                    site, rows, query, stream, src_start=src, dst_start=dst, count=count
                 ):
                     window.written[layer] = rows, dst + count
 
@@ -206,14 +200,14 @@ class QueryWindows(BaseResourceManager):
             raise RuntimeError("Query buffer already in use")
         event = self._events.pop(layer)
         stream = None
-        if event is not None:
-            stream = torch.cuda.current_stream(event.device)
-            stream.wait_event(event)
         try:
+            if event is not None:
+                stream = torch.cuda.current_stream(event.device)
+                stream.wait_event(event)
             yield stream
         finally:
             self._events[layer] = event
-            if event is not None:
+            if event is not None and stream is not None:
                 event.record(stream)
 
     @contextmanager

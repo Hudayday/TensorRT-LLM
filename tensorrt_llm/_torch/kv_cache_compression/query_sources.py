@@ -101,8 +101,8 @@ def _subscribe_mla(layer, stack, record):
     else:
         # Dense cached prefill applies RoPE to Q in place during the context append.
         mha = getattr(layer, "mha", None)
-        _observe(mha, "mla_rope_append_paged_kv_assign_q", appended, stack, record)
-        _observe(mha, "append_fp4_mla_context_cache", appended, stack, record)
+        for name in ("mla_rope_append_paged_kv_assign_q", "append_fp4_mla_context_cache"):
+            _observe(mha, name, appended, stack, record)
 
 
 def _native_source(layer) -> QuerySource | None:
