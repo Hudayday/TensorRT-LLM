@@ -639,3 +639,26 @@ def test_shared_context_copies_unit_fp8_into_its_own_slot():
             assert rows.dtype == q.dtype
             assert torch.equal(rows.float(), expected.float())
     windows.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_pipeline_capture_only_binds_local_layers(host_copies):
+    """Layer 1 belongs to the second PP rank. Its Q does not cross a stage boundary."""
+    for rank in (0, 1):
+        layer = _attention()
+        layer.layer_idx = rank
+        engine = _engine(layer)
+        engine.mapping = Mapping(world_size=2, rank=rank, tp_size=1, pp_size=2)
+        windows = _bind_cpu(layer, engine=engine)
+        if rank == 0:
+            assert windows is None
+            assert "preprocess_qkv" not in vars(layer)
+            continue
+        request = _request(0, 2, 0, 2)
+        x = torch.arange(24, dtype=torch.float32).reshape(2, 12)
+        md = _prepare(windows, request)
+        with _forward(md):
+            layer(torch.arange(2), x, md)
+        _check(windows, request, x[-1:, :6] + 10)
+        windows.shutdown()
+    host_copies.assert_called_once()

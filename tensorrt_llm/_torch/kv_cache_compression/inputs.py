@@ -85,12 +85,13 @@ class QueryWindows(BaseResourceManager):
         args, mapping = model_engine.llm_args, model_engine.mapping
         if (
             mapping.cp_size != 1
-            or mapping.pp_size != 1
+            or getattr(mapping, "helix_repurposed_cp_size", 1) > 1
             or model_engine.spec_config is not None
             or args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
             or args.torch_compile_config is not None
         ):
             return None
+        # Pipeline stages subscribe only to the global layer IDs they actually own.
         sources = query_sources(model_engine.model, spec.layers)
         return cls(spec.width, capacity, sources) if sources else None
 
