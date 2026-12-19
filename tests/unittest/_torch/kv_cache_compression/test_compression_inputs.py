@@ -140,11 +140,14 @@ def test_one_row_replay_and_cancellation_invalidate_old_plans():
     query = torch.arange(4, dtype=torch.float32).reshape(1, 4)
     with _forward(_prepare(manager, first)):
         windows.record(3, query)
+        windows.record(1, torch.zeros(1, 6))
         with windows.query_window(first, 3) as rows:
             address = rows.data_ptr()
             assert torch.equal(rows.flatten(1), query)
-            with windows._access(1), pytest.raises(RuntimeError, match="already in use"):
-                windows.record(3, query)
+            with windows.query_window(first, 1) as other:
+                assert other is not None
+                with pytest.raises(RuntimeError, match="already in use"):
+                    windows.record(3, query)
     first.prompt_len, first.context_current_position, first.context_chunk_size = 6, 0, 5
     with _forward(_prepare(manager, first)):
         windows.record(3, query)

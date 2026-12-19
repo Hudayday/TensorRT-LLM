@@ -17,6 +17,7 @@ from ..pyexecutor import device_copy
 from ..pyexecutor.ced_replay import encoder_replay_tokens
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..utils import get_model_extra_attrs
+from .buffers import reserve_rows, use_buffers
 from .query_sources import QuerySource, query_sources
 
 if TYPE_CHECKING:
@@ -62,7 +63,7 @@ class QueryWindows(BaseResourceManager):
         with ExitStack() as stack:
             for i, source in sources.items():
                 heads, dim, dtype = source.geometry
-                rows = torch.empty((capacity, width, heads, dim), dtype=dtype, device=device)
+                rows = reserve_rows(capacity, width, heads, dim, dtype=dtype, device=device)
                 self._storage[i, dtype] = rows
                 if source.unit_fp8:
                     # Reuse the first half of each slot for unit-scale FP8.
@@ -184,7 +185,9 @@ class QueryWindows(BaseResourceManager):
         if query.ndim not in (2, 3) or len(query) < last + count:
             return
         site = device_copy.CopySite.KVCC_QUERY
-        with self._access(layer) as stream:
+        if layer not in self._events:
+            raise RuntimeError("Query buffer already in use")
+        with use_buffers(self._events[layer]) as stream:
             for window, src, dst, count in self._spans:
                 rows, filled = window.written.get(layer, (window.views[key], 0))
                 if rows.dtype != query.dtype or filled != dst:
@@ -195,27 +198,17 @@ class QueryWindows(BaseResourceManager):
                     window.written[layer] = rows, dst + count
 
     @contextmanager
-    def _access(self, layer: int):
-        if layer not in self._events:
-            raise RuntimeError("Query buffer already in use")
-        event = self._events.pop(layer)
-        stream = None
-        try:
-            if event is not None:
-                stream = torch.cuda.current_stream(event.device)
-                stream.wait_event(event)
-            yield stream
-        finally:
-            self._events[layer] = event
-            if event is not None and stream is not None:
-                event.record(stream)
-
-    @contextmanager
     def query_window(self, request: LlmRequest, layer: int) -> Iterator[torch.Tensor | None]:
         """Borrow a complete [tokens, local heads, head dim] window on the caller stream."""
         rows, filled = self._owner(request).written.get(layer, (None, 0))
         if rows is None or filled != len(rows):
             yield None
             return
-        with self._access(layer):
-            yield rows
+        if layer not in self._events:
+            raise RuntimeError("Query buffer already in use")
+        event = self._events.pop(layer)
+        try:
+            with use_buffers(event):
+                yield rows
+        finally:
+            self._events[layer] = event
