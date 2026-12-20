@@ -391,13 +391,19 @@ def test_pitched_query_capture_dispatches_no_torch_ops():
     req = _request(1, 4, 0, 4)
     packed = torch.arange(48, device="cuda", dtype=torch.float32).reshape(4, 12)
     for query in (packed, (packed + 1)[:, :6].view(4, 2, 3), packed[:, :6].contiguous()):
-        with _forward(_prepare(windows, req)):
-            with NoTorchOps():
+        with NoTorchOps():
+            with _forward(_prepare(windows, req)):
                 windows.record(1, query)
                 with windows.query_window(req, 1) as rows:
                     assert rows.shape == (3, 2, 3)
-            _check(windows, req, query.flatten(1)[1:, :6])
+        _check(windows, req, query.flatten(1)[1:, :6])
     _check(windows, req, None, 3)
+    short = _request(1, 1, 0, 1)
+    with NoTorchOps():
+        with _forward(_prepare(windows, short)):
+            _check(windows, short, None)
+            windows.record(1, packed)
+    _check(windows, short, packed[:1, :6])
     windows.shutdown()
 
 

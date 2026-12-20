@@ -45,7 +45,7 @@ class QueryWindowSpec:
 class _Window:
     request: LlmRequest
     end: int
-    views: dict[tuple[int, torch.dtype], torch.Tensor]
+    slot: int
     # Prefill advances in order. A gap or a change of format leaves the window incomplete.
     written: dict[int, tuple[torch.Tensor, int]] = field(default_factory=dict)
 
@@ -60,7 +60,7 @@ class QueryWindows(BaseResourceManager):
         self._owners: dict[int, _Window] = {}
         self._batch: dict[int, LlmRequest] = {}
         self._spans = None
-        self._storage: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+        self._storage: dict[tuple[int, torch.dtype], tuple[torch.Tensor, ...]] = {}
         self._events: dict[int, torch.cuda.Event | None] = {}
         pinned = torch.device(device).type == "cpu" and prefer_pinned()
         with ExitStack() as stack:
@@ -69,11 +69,13 @@ class QueryWindows(BaseResourceManager):
                 rows = torch.empty(
                     (capacity, width, heads, dim), dtype=dtype, device=device, pin_memory=pinned
                 )
-                self._storage[i, dtype] = rows
+                # Keep one full-width view per slot across request lifetimes.
+                self._storage[i, dtype] = rows.unbind(0)
                 if source.unit_fp8:
                     # Reuse the first half of each slot for unit-scale FP8.
                     fp8 = torch.float8_e4m3fn
-                    self._storage[i, fp8] = rows.view(fp8).view(capacity, -1, heads, dim)
+                    fp8_rows = rows.view(fp8).view(capacity, -1, heads, dim)
+                    self._storage[i, fp8] = fp8_rows[:, :width].unbind(0)
                 self._events[i] = (
                     torch.cuda.current_stream(rows.device).record_event() if rows.is_cuda else None
                 )
@@ -115,9 +117,7 @@ class QueryWindows(BaseResourceManager):
             slot = req.py_seq_slot
             if slot is None or not 0 <= slot < self.capacity:
                 raise ValueError("Invalid query capture slot")
-            length = min(self.width, req.prompt_len)
-            views = {key: t[slot, :length] for key, t in self._storage.items()}
-            self._owners[slot] = _Window(req, req.prompt_len, views)
+            self._owners[slot] = _Window(req, req.prompt_len, slot)
 
     def free_resources(self, request: LlmRequest) -> None:
         if self._batch.get(request.py_request_id) is request:
@@ -183,8 +183,8 @@ class QueryWindows(BaseResourceManager):
         md = ref() if ref else None
         if md is None or md.is_cuda_graph or not md.num_contexts:
             return
-        key = layer, query.dtype
-        if key not in self._storage or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
+        slots = self._storage.get((layer, query.dtype))
+        if slots is None or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
             return
         if self._spans is None:
             self._spans = self._prompt_spans(md)
@@ -199,7 +199,7 @@ class QueryWindows(BaseResourceManager):
             raise RuntimeError("Query buffer already in use")
         with use_buffers(self._events[layer]) as stream:
             for window, src, dst, count in self._spans:
-                rows, filled = window.written.get(layer, (window.views[key], 0))
+                rows, filled = window.written.get(layer, (slots[window.slot], 0))
                 if rows.dtype != query.dtype or filled != dst:
                     continue
                 if device_copy.copy_rows(
@@ -210,8 +210,9 @@ class QueryWindows(BaseResourceManager):
     @contextmanager
     def query_window(self, request: LlmRequest, layer: int) -> Iterator[torch.Tensor | None]:
         """Borrow a complete [tokens, local heads, head dim] window on the caller stream."""
-        rows, filled = self._owner(request).written.get(layer, (None, 0))
-        if rows is None or filled != len(rows):
+        window = self._owner(request)
+        rows, filled = window.written.get(layer, (None, 0))
+        if rows is None or filled != min(window.end, self.width):
             yield None
             return
         if layer not in self._events:
@@ -219,6 +220,7 @@ class QueryWindows(BaseResourceManager):
         event = self._events.pop(layer)
         try:
             with use_buffers(event):
-                yield rows
+                # Narrow short prompts only when a consumer actually borrows them.
+                yield rows if filled == self.width else rows[:filled]
         finally:
             self._events[layer] = event
