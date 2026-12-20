@@ -132,6 +132,30 @@ def test_cross_chunk_query_uses_packed_rows_and_only_query_columns(host_copies):
 
 
 @pytest.mark.cpu_only
+def test_query_plan_follows_the_active_packed_context(host_copies):
+    windows = _windows()
+    a, b = _request(0, 1, 0, 1), _request(1, 2, 0, 2)
+    first = torch.arange(18, dtype=torch.float32).reshape(3, 6)
+    second = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    with _forward(_prepare(windows, a, b)):
+        windows.record(1, first)
+        # Another forward can publish different metadata before the next layer.
+        with _forward(_packed(_request(8, 1, 0, 1), b)):
+            windows.record(3, second)
+        _check(windows, a, None, 3)
+    md = _packed(b, a)
+    with _forward(md):
+        windows.record(3, second[:-1])  # Incomplete producer output must not publish a window.
+        _check(windows, b, None, 3)
+        windows.record(3, second)
+    _check(windows, a, first[:1])
+    _check(windows, b, first[2:])
+    _check(windows, a, second[2:], 3)
+    _check(windows, b, second[1:2], 3)
+    assert host_copies.call_count == 4
+
+
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("host_copies")
 def test_one_row_replay_and_cancellation_invalidate_old_plans():
     windows = _windows()
@@ -177,7 +201,7 @@ def test_reused_prefix_contributes_only_computed_rows():
     full.py_ced_replay = EncoderReplay(request_id=0, cache_identity=0, global_end=8, start=6)
     with (
         _forward(_prepare(windows, partial, full)),
-        patch.object(windows, "_prompt_spans", wraps=windows._prompt_spans) as plan,
+        patch.object(windows, "_plan_copies", wraps=windows._plan_copies) as plan,
     ):
         windows.record(3, query)
         windows.record(1, torch.zeros(3, 6))
@@ -265,11 +289,14 @@ def test_missing_provider_and_ineligible_engine_have_no_storage():
     duplicate = torch.nn.ModuleList([_attention(), _attention()])
     fused, skipped, custom = _attention(), _attention(), _attention()
     fused.rope_fusion, skipped.skip_rope, custom.preprocess_qkv = True, True, Mock()
-    compiled = _engine(_attention())
-    compiled.llm_args.torch_compile_config = object()
     engines = [_engine(m) for m in (torch.nn.Identity(), duplicate, fused, skipped, custom)]
+    compiled, graph, speculative, cp = (_engine(_attention()) for _ in range(4))
+    compiled.llm_args.torch_compile_config = object()
+    graph.llm_args.prefill_cuda_graph_backend = PrefillCudaGraphBackend.PIECEWISE
+    speculative.spec_config = object()
+    cp.mapping = Mapping(world_size=2, cp_size=2)
     with patch.object(QueryWindows, "__init__", side_effect=AssertionError):
-        for engine in [*engines, compiled]:
+        for engine in [*engines, compiled, graph, speculative, cp]:
             assert QueryWindows.bind(QueryWindowSpec((1,), 1), engine, capacity=2) is None
 
 
@@ -539,6 +566,18 @@ class _CSA2(torch.nn.Module):
 
     def _project_prefill_query_and_swa(self, q, **kwargs):
         return -q, q, -q
+
+
+@pytest.mark.cpu_only
+def test_existing_query_subscription_is_never_replaced():
+    layer = _CSA2()
+    windows = _bind_cpu(layer)
+    assert windows is not None
+    try:
+        with patch.object(QueryWindows, "__init__", side_effect=AssertionError):
+            assert QueryWindows.bind(QueryWindowSpec((1,), 1), _engine(layer), capacity=2) is None
+    finally:
+        windows.shutdown()
 
 
 @pytest.mark.cpu_only
