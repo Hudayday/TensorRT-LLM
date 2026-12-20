@@ -147,12 +147,16 @@ class QueryWindows(BaseResourceManager):
     def _prompt_spans(self, md):
         """Map the decoder's final packed order to prompt tails once per batch."""
         ids, lengths, n = md.request_ids, md.prompt_lens, md.num_contexts
+        # Incomplete or foreign metadata can precede the local forward. Retry on the next call.
         if not ids or not lengths or n != len(self._batch) or min(len(ids), len(lengths)) < n:
-            return []
+            return None
         spans, offset = [], 0
         for i in range(n):
             req = self._batch.get(ids[i])
-            if req is None or encoder_replay_tokens(req):
+            if req is None:
+                return None
+            if encoder_replay_tokens(req):
+                # Decoder layers can drop the replay rows. No single offset plan covers them.
                 return []
             count = lengths[i]
             offset += count  # Dummy rows also occupy space in Q.
