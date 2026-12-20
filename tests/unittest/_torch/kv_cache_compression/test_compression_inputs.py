@@ -175,8 +175,13 @@ def test_reused_prefix_contributes_only_computed_rows():
     _check(windows, full, query[1:], 3)
     _check(windows, partial, None, 3)
     full.py_ced_replay = EncoderReplay(request_id=0, cache_identity=0, global_end=8, start=6)
-    with _forward(_prepare(windows, partial, full)):
+    with (
+        _forward(_prepare(windows, partial, full)),
+        patch.object(windows, "_prompt_spans", wraps=windows._prompt_spans) as plan,
+    ):
         windows.record(3, query)
+        windows.record(1, torch.zeros(3, 6))
+        plan.assert_called_once()
     _check(windows, full, None, 3)
 
 

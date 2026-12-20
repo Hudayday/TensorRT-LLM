@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from tensorrt_llm._utils import prefer_pinned
+
 from ..pyexecutor import device_copy
 from ..pyexecutor.ced_replay import encoder_replay_tokens
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..utils import get_model_extra_attrs
-from .buffers import reserve_rows, use_buffers
+from .buffers import use_buffers
 from .query_sources import QuerySource, query_sources
 
 if TYPE_CHECKING:
@@ -60,10 +62,13 @@ class QueryWindows(BaseResourceManager):
         self._spans = None
         self._storage: dict[tuple[int, torch.dtype], torch.Tensor] = {}
         self._events: dict[int, torch.cuda.Event | None] = {}
+        pinned = torch.device(device).type == "cpu" and prefer_pinned()
         with ExitStack() as stack:
             for i, source in sources.items():
                 heads, dim, dtype = source.geometry
-                rows = reserve_rows(capacity, width, heads, dim, dtype=dtype, device=device)
+                rows = torch.empty(
+                    (capacity, width, heads, dim), dtype=dtype, device=device, pin_memory=pinned
+                )
                 self._storage[i, dtype] = rows
                 if source.unit_fp8:
                     # Reuse the first half of each slot for unit-scale FP8.
@@ -143,12 +148,12 @@ class QueryWindows(BaseResourceManager):
         """Map the decoder's final packed order to prompt tails once per batch."""
         ids, lengths, n = md.request_ids, md.prompt_lens, md.num_contexts
         if not ids or not lengths or n != len(self._batch) or min(len(ids), len(lengths)) < n:
-            return None
+            return []
         spans, offset = [], 0
         for i in range(n):
             req = self._batch.get(ids[i])
             if req is None or encoder_replay_tokens(req):
-                return None
+                return []
             count = lengths[i]
             offset += count  # Dummy rows also occupy space in Q.
             if req.is_dummy:
