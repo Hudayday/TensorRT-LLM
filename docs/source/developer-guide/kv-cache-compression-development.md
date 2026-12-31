@@ -257,9 +257,65 @@ A policy can select complete groups of contiguous tokens. The group size is inde
 The policy owns scoring, selection, and communication. The mover owns the translation to physical rows.
 TriAttention retains its dense scorer and absolute positions.
 
-Declare the layouts in `EvictionCapabilities.kv_layouts`. Pass `granularity` once when building each layout.
-Specify a positive multiple of the storage alignment. An explicit `granularity=1` selects relative token IDs.
-Omit the keyword only for the existing absolute-token interface with `prepare_inputs`.
+#### Automatic binding
+
+For a position-only method, declare the decision scope. KVCC resolves each cache once at bind time.
+It allocates the ID rows, gathers page tables, runs the mover, and updates each request's length.
+The example keeps up to 64 recent eligible groups. It checks the budget every 256 decoded tokens.
+
+```python
+import torch
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
+    EvictionCapabilities, TokenEvictionManager,
+)
+
+
+class KeepRecent(TokenEvictionManager):
+    capabilities = EvictionCapabilities.shared_groups()
+    max_keep_groups = 64
+    max_requests_per_round = 8
+
+    def should_evict(self, request, source_length):
+        decoded = source_length + request.py_num_compressed_tokens - request.py_prompt_len
+        return decoded > 0 and decoded % 256 == 0
+
+    def select(self, batch, out):
+        counts = []
+        for i, item in enumerate(batch):
+            n = item.groups.count
+            count = min(n, self.max_keep_groups)
+            torch.arange(n - count, n, out=out[i, 0, :count])
+            counts.append(count)
+        return counts
+```
+
+Use a configuration with `changes_physical_kv_length = True`.
+Register the instance as `ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER` in `extra_resource_managers`.
+Disable block reuse. See `test_auto_eviction.py` for a random selector that uses the same interface.
+
+The manager supplies `item.request`, `item.logical_length` and `item.groups`.
+Use the current CUDA stream. Write relative int32 IDs to `out[request, decision, :count]`.
+Return one host count per request. Every decision for that request must retain the same count.
+The default round handles one request. Set `max_keep_groups` to limit the row width below the maximum sequence capacity.
+
+| Declaration | Contract |
+|---|---|
+| `EvictionCapabilities.shared_groups()` | One row per request across all heads and layers. Use each supported layout's minimum alignment. |
+| `EvictionCapabilities.shared_groups(layouts=("mla",))` | Allow only the MLA family, including compatible sparse layouts. Use `("dense",)` for paired KV. |
+| `EvictionCapabilities.shared_groups(granularity=8)` | Require eight tokens per group. Reject a cache that needs larger or incompatible groups. |
+| `EvictionCapabilities(selection="per_head")` | One row per local dense KV head. |
+| `EvictionCapabilities(selection="per_layer_per_head")` | One row per full-attention layer and local KV head, in layer-major order. |
+
+Declare parallelism and communication stages separately. Ranks must agree on group geometry and keep counts.
+An algorithm that reads key content must specify the semantics of those inputs. KVCC never substitutes a latent norm for a key norm.
+Unknown cache layouts fail binding. Dense compaction requires HND BF16 pages of 32 or 128 tokens and head dimensions of 64 or 128.
+
+#### Manual binding
+
+Use `EvictionCapabilities.kv_layouts` for a custom binding with explicit physical layouts.
+Pass `granularity` once when building each layout. Specify a positive multiple of the storage alignment.
+An explicit `granularity=1` selects relative token IDs.
+Omit the keyword only for the absolute-token interface with `prepare_inputs`.
 
 | Layout | Builder and mover | Alignment in tokens | Moved records |
 |---|---|---:|---|
@@ -267,6 +323,8 @@ Omit the keyword only for the existing absolute-token interface with `prepare_in
 | `mla`, `sparse_mla` | `build_mla_layout`, `MLAKVCompaction` | 1 | Latents, block scales, and each DSA owner's index codes and scales |
 | `glm_kpool` | `build_mla_layout`, `MLAKVCompaction` | 4 | GLM-5.3-Flash latents, keys, gates and pooled keys |
 | `deepseek_v4` | `build_mla_layout`, `MLAKVCompaction` | 128 | DeepSeek-V4 CSA and index rows, HCA rows, and the live tails of sliding and compressor state |
+| NVFP4 MLA with cross-token V scales | `build_mla_layout`, `MLAKVCompaction` | 128 | Complete pages, packed V, K and V scales, and the live BF16 tail ring |
+| `csa2` | `build_mla_layout`, `MLAKVCompaction` | 8 for V4.1 Flash | Shared GLOBAL and INDEX records, private SWA and unfinished compressor state |
 
 Bind the mover with the policy's fixed buffers. This example uses one shared position row per request.
 Use the same calls for paired K/V with the dense builder and mover.
@@ -311,15 +369,26 @@ Use a single beam and device-resident, unsharded pages. Release buffer views aft
 GLM-5.3-Flash uses incomplete pool members directly until a fourth member completes the group.
 Both token-row and page-header pool keys move with intact groups.
 Kimi K3 and K3.1 can move ordinary BF16 or FP8 latent pages, including supported DSA indexes.
-Recurrent and convolution state stay in their original slots. Hybrid replay, separate drafts and the FP4 V-scale ring need separate handling.
+Recurrent and convolution state stay in their original slots. Ordinary KDA 2FP4 decode retains its live history separately.
+For NVFP4 MLA with cross-token V scales, KVCC copies opaque 128-token pages without requantization.
+It protects the last 16 tokens and copies every page that contains the live BF16 ring or a reservation.
 
 DeepSeek-V4 emits a CSA row every four tokens and an HCA row every 128 tokens.
 One aligned decision thus covers 32 CSA rows per CSA layer and one HCA row per HCA layer.
 Partial groups live in the compressor state and SWA. The mover preserves the latest 128 tokens and the CSA overlap.
 The next append uses physical lengths for storage and logical positions for rotary embeddings.
-Use ordinary on-device pages without speculative rewind, footer scales, or mixed precision tiers.
+For `fp8_ds_mla`, each copy uses the writer's data and scale segments. FlashInfer SWA repeats the footer every 64 rows.
 Size the sliding pools for the peak uncommitted decode suffix while KVCC holds history at the prompt.
-Dropping 128 tokens need not free a 256-token page. V4.1 CSA2 has a different storage contract.
+Dropping 128 tokens need not free a 256-token page.
+
+DeepSeek-V4.1 CSA2 uses one physical copy per owner, including the index footer every 64 rows.
+The last unpaired token stays in the compressor state. Decode writes to compacted slots while RoPE uses the original positions.
+Use the built-in model. Modeling V2 `auto` falls back to it. The `require` setting rejects token eviction.
+CSA2 requires local execution with all SWA layers.
+
+Binding rejects mixed precision tiers, sparse offload, hybrid speculative decoding and drafts with independent histories.
+A separate draft that follows the same confirmed history requires explicit support, shared decisions and compatible caches.
+Ordinary cache suspension remains under KVCM control. KVCC skips suspended requests.
 
 ## Storage-bound methods
 

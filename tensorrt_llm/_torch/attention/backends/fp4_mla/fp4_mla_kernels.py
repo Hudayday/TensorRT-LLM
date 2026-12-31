@@ -1384,6 +1384,7 @@ def _fp4_mla_generation_fused_qk_rope_cache_update_kernel(
     q_sf_out_ptr,
     kv_lens_ptr,
     prompt_lens_ptr,
+    rope_positions_ptr,
     helix_position_offsets_ptr,
     helix_local_slots_ptr,
     helix_is_inactive_rank_ptr,
@@ -1425,6 +1426,7 @@ def _fp4_mla_generation_fused_qk_rope_cache_update_kernel(
     K_RESIDUAL_D: tl.constexpr,
     STORE_K_RESIDUAL: tl.constexpr,
     FUSE_ROPE_CACHE_STORE: tl.constexpr,
+    USE_LOGICAL_POSITIONS: tl.constexpr,
     USE_HELIX: tl.constexpr,
     USE_HELIX_LOCAL_SLOTS: tl.constexpr,
     WRITE_V_PACKED: tl.constexpr,
@@ -1465,12 +1467,13 @@ def _fp4_mla_generation_fused_qk_rope_cache_update_kernel(
     if gen_len <= 0:
         return
     kv_len = tl.load(kv_lens_ptr + seq_idx)
-    # Generation tokens are request-major. Deriving their absolute position
-    # here avoids materializing per-token metadata in a CUDA graph.
+    # Compaction changes the append slot while preserving logical RoPE positions.
     first_new_pos = kv_len - gen_len
     rope_first_new_pos = first_new_pos
     if USE_HELIX:
         rope_first_new_pos = tl.load(helix_position_offsets_ptr + seq_idx * gen_len)
+    elif USE_LOGICAL_POSITIONS:
+        rope_first_new_pos = tl.load(rope_positions_ptr + seq_idx)
     if USE_HELIX_LOCAL_SLOTS:
         # Helix owns a contiguous rank-local subset of a linear verify group,
         # but that subset can begin at any token in the group.
@@ -1959,8 +1962,6 @@ def _fp4_mla_generation_fused_qk_rope_cache_update_kernel(
             position = first_new_pos.to(tl.int64)
             if position < 0:
                 return
-            # Under helix the cache slot is rank-local while RoPE must use the
-            # GLOBAL position; they coincide everywhere else.
             rope_position = rope_first_new_pos.to(tl.int64)
             page_idx = position // page_size
             page_pos = position - page_idx * page_size

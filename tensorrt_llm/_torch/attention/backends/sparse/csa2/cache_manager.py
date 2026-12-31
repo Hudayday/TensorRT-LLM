@@ -2326,13 +2326,18 @@ class CSA2CacheManager(KVCacheManagerV2):
             tokens += request.max_new_tokens
         pages = (max(0, tokens) + self.tokens_per_block - 1) // self.tokens_per_block
         sizes, windows = self._get_runtime_cache_size_layer_components()
+        # Eviction owns the committed boundary. Every sliding pool retains the
+        # decode suffix until the policy moves it, possibly at the last step.
+        suffix = 0
+        if not context and getattr(self, "kv_compression_manages_history", False):
+            suffix = max(0, tokens - request.prompt_len - 1)
         return sum(
             size
             * self.tokens_per_block
             * (
                 pages
                 if context or window is None
-                else min(pages, (window + self.tokens_per_block - 1) // self.tokens_per_block + 1)
+                else min(pages, math.ceil((window + suffix) / self.tokens_per_block) + 1)
             )
             for size, window in zip(sizes, windows)
         )

@@ -20,16 +20,10 @@ if TYPE_CHECKING:
 def build_glm_kpool_layout(manager: Glm5NextCacheManager) -> MLALayout:
     """Describe the token fields and complete pool keys. KDA slots remain with KVCM."""
     from ....attention.backends.sparse.glm_kpool.params import glm_kpool_cache_row_dim
-    from ....modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+    from .kimi import check_kda_compaction
     from .mla import _MLAPlanes
 
-    if (
-        manager.spec_config is not None
-        or manager.kda_verify_mode != KDAVerifyMode.INTERMEDIATE
-        or manager.draft_layer_ids
-        or getattr(manager, "has_standalone_draft_cache", False)
-    ):
-        raise ValueError("GLM pool compaction does not support KDA replay or draft caches")
+    check_kda_compaction(manager)
     tokens = manager.tokens_per_block
     group = manager.index_kpool
     head = manager.index_head_dim

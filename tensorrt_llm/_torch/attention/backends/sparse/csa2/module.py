@@ -2261,6 +2261,14 @@ class DeepseekV41Attention(nn.Module):
         """
         precomputed = self.layer.layer_idx in attn_metadata.csa2_precomputed_kv_layers
         compression = attn_metadata.get_compression_batch(self.layer.layer_idx)
+        # Resolve all owners before projection streams fork or local decoder replay
+        # publishes its boundary owner. SWA slots still use the compact positions.
+        if (
+            self.layer.layer_idx == 0
+            and getattr(attn_metadata.kv_cache_manager, "kv_compression_manages_history", False)
+            and attn_metadata.num_generations
+        ):
+            attn_metadata.set_decode_rope_positions(positions)
         compressed_positions = (
             attn_metadata.get_compressed_positions(self.layer.layer_idx)
             if self.layer.mode == CSA2Mode.FULL

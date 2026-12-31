@@ -6452,8 +6452,12 @@ def create_py_executor_resources(
     if compression_manager is not None:
         from ..kv_cache_compression.runtime import bind_compression_manager
         bind_compression_manager(
-            compression_manager, mapping, kv_cache_manager,
-            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER))
+            compression_manager,
+            mapping,
+            kv_cache_manager,
+            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
+            model=getattr(model_engine, "model", None),
+            spec_config=getattr(model_engine, "spec_config", None))
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the

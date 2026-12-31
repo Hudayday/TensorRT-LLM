@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import torch
 
@@ -35,8 +35,11 @@ class _Plane(NamedTuple):
     slot_stride: int
     row_width: int
     pool: int
-    tokens_per_row: int = 1
-    tail_tokens: int = 0
+    tokens_per_row: int
+    tail_tokens: int
+    segment_rows: int
+    segment_gap: int
+    copy_partial_page: bool
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,8 @@ class _MLAPlanes:
         *,
         split: int = 0,
         split_group: int = 1,
+        segment_rows: int = 0,
+        copy_partial_page: bool = False,
         tokens_per_row: int = 1,
         tail_tokens: int = 0,
         pool: int | None = None,
@@ -95,10 +100,16 @@ class _MLAPlanes:
         if not address or address % 4 or width <= 0 or width % 4 or stride != width * rows:
             raise ValueError(f"Invalid MLA page geometry at layer {local} for {role}")
         step = stride * scale // 4
+        if copy_partial_page and (rows != 1 or split):
+            raise ValueError("Partial page copies need one opaque row per page")
+        # Each segment stores all data rows followed by all scale rows.
+        # Each plane skips the other field before it reads the next segment.
+        segment = segment_rows or rows
+        if segment <= 0 or rows % segment or (segment_rows and not split):
+            raise ValueError("Invalid MLA segment size")
         if split:
-            if split % 4 or not 0 < split < width or split_group <= 0 or rows % split_group:
+            if split % 4 or not 0 < split < width or split_group <= 0 or segment % split_group:
                 raise ValueError("Invalid index code width")
-            # A page header may hold one pooled key for several adjacent tokens.
             self.planes.append(
                 _Plane(
                     address,
@@ -107,11 +118,26 @@ class _MLAPlanes:
                     pool,
                     tokens_per_row * split_group,
                     tail_tokens,
+                    segment // split_group,
+                    segment * (width - split) // 4 if segment < rows else 0,
+                    False,
                 )
             )
-            address += rows * split
+            address += segment * split
             width -= split
-        self.planes.append(_Plane(address, step, width // 4, pool, tokens_per_row, tail_tokens))
+        self.planes.append(
+            _Plane(
+                address,
+                step,
+                width // 4,
+                pool,
+                tokens_per_row,
+                tail_tokens,
+                segment,
+                segment * split // 4 if segment < rows else 0,
+                copy_partial_page,
+            )
+        )
 
     def layout(self, required_alignment: int = 1, protected_tokens: int = 0) -> MLALayout:
         if not self.planes:
@@ -122,7 +148,7 @@ class _MLAPlanes:
                 or not 0 <= plane.tail_tokens <= protected_tokens
             ):
                 raise ValueError("Incompatible MLA group size or protected window")
-            if plane.tail_tokens and plane.tokens_per_row != 1:
+            if plane.tail_tokens and plane.tokens_per_row != 1 and not plane.copy_partial_page:
                 raise ValueError("Sliding MLA state must use token units")
         return MLALayout(
             self.manager,
@@ -134,8 +160,11 @@ class _MLAPlanes:
         )
 
 
-def build_mla_layout(manager: KVCacheManagerV2, *, granularity: int | None = None) -> MLALayout:
+def build_mla_layout(
+    manager: KVCacheManagerV2, *, granularity: int | Literal["auto"] | None = None
+) -> MLALayout:
     """Bind all token fields. Group widths count tokens in the uncompressed input."""
+    from ....attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
     from ....attention.backends.sparse.deepseek_v4.cache_manager import DeepseekV4CacheManager
     from ....attention.backends.sparse.glm_kpool.cache_manager import Glm5NextCacheManager
 
@@ -143,11 +172,19 @@ def build_mla_layout(manager: KVCacheManagerV2, *, granularity: int | None = Non
         raise ValueError("MLA compaction needs a single beam and a key-only cache")
     if manager.mapping.cp_size > 1 or manager.mapping.helix_repurposed_cp_size > 1:
         raise ValueError("MLA compaction requires an unsharded token sequence")
-    if manager._sparse_kv_offload is not None or manager.mixed_precision_high_layers:
-        raise ValueError("MLA compaction requires a single device-resident representation")
+    if manager._sparse_kv_offload is not None or getattr(
+        manager, "_enable_kv_cache_offload", False
+    ):
+        raise ValueError("MLA compaction requires device-resident pages without sparse offload")
+    if manager.mixed_precision_high_layers:
+        raise ValueError("MLA compaction cannot move mixed precision tiers")
     if manager.tokens_per_block != manager._ledger_tokens_per_block:
         raise ValueError("MLA compaction requires one slot per logical block")
-    if isinstance(manager, DeepseekV4CacheManager):
+    if isinstance(manager, CSA2CacheManager):
+        from .csa2 import build_csa2_layout
+
+        layout = build_csa2_layout(manager)
+    elif isinstance(manager, DeepseekV4CacheManager):
         from .deepseek_v4 import build_deepseek_v4_layout
 
         layout = build_deepseek_v4_layout(manager)
@@ -155,8 +192,14 @@ def build_mla_layout(manager: KVCacheManagerV2, *, granularity: int | None = Non
         from .glm_kpool import build_glm_kpool_layout
 
         layout = build_glm_kpool_layout(manager)
+    elif getattr(manager, "fp4_mla_layout", None) is not None:
+        from .kimi import build_kimi_fp4_layout
+
+        layout = build_kimi_fp4_layout(manager)
     else:
         layout = _token_layout(manager)
+    if granularity == "auto":
+        granularity = layout.required_alignment
     check_granularity(granularity, layout.required_alignment)
     return replace(layout, granularity=granularity)
 
@@ -313,7 +356,6 @@ class MLAKVCompaction(CompactionBatch):
         )
         if kept_positions.shape[0] != self.max_requests_per_round:
             raise ValueError("MLA compaction needs one row per request slot")
-        self.kept_positions = kept_positions
         self._tables = tuple(
             _MLAPageTable(
                 manager,

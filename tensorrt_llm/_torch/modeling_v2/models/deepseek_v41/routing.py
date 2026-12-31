@@ -94,6 +94,17 @@ def route(
     Each target is imported where it is returned, so declining costs no import
     of modeling code.
     """
+    # These targets use the compact cache coordinates for both RoPE and page addressing.
+    compression = getattr(llm_args, "kv_cache_compression_config", None)
+    extra = getattr(llm_args, "extra_resource_managers", None)
+    if extra:
+        from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+
+        manager = extra.get(ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        if manager is not None:
+            compression = manager.config
+    if getattr(compression, "changes_physical_kv_length", False):
+        raise NoTarget("KV token eviction requires the built-in DeepSeek-V4.1 model")
     if llm_args.engram_config is not None and llm_args.engram_config.fabric_sharing is not None:
         raise NoTarget("engram_config.fabric_sharing requires the built-in DeepSeek-V4.1 model")
     pretrained_config = model_config.pretrained_config

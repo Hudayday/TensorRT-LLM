@@ -32,7 +32,6 @@ import triton
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._utils import current_cuda_stream
 from tensorrt_llm.logger import logger
 
@@ -44,6 +43,7 @@ from ...pyexecutor.config_utils import get_layer_attention_window
 from ...speculative.interface import SpeculativeDecodingMode
 from ..buffers import KVCCBuffers, use_buffers
 from ..token_eviction.compaction import DenseKVCompaction, KVLayout, build_dense_kv_layout
+from ..token_eviction.compaction.binding import find_vanilla_layer, resolve_attention_windows
 from ..token_eviction.manager import EvictionCapabilities, EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import (
     PADDED_HEAD_COLUMNS,
@@ -85,49 +85,6 @@ _FAILED_TP_PLAN = (-1,) * len(_EMPTY_TP_PLAN)
 
 _MEAN_PHASE_MAX_POSITION = 1 << 24
 _MEAN_PHASE_MAX_OFFSET = 1 << 16
-
-
-def _find_vanilla_layer(*configs) -> int | None:
-    """A layer may override the backend selected by its model."""
-    from ...attention.backends import VanillaAttention
-
-    for config in configs:
-        for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
-            layer = ref()
-            name = getattr(layer, "attn_backend", None)
-            if (name or "").upper() == "VANILLA" or isinstance(
-                getattr(layer, "attn", None), VanillaAttention
-            ):
-                return layer.layer_idx
-    return None
-
-
-def _resolve_attention_windows(model, text_config, specs) -> dict[int, int | None]:
-    """Resolve per-layer overrides before falling back to the generic text configuration."""
-    windows = {i: spec.attention_window for i, spec in enumerate(specs or ())}
-    if getattr(text_config, "model_type", None) == "exaone_moe":
-        from ...models.modeling_exaone_moe import get_exaone_attention_window
-
-        n = text_config.num_hidden_layers
-        total = n + len(getattr(text_config, "mtp_layer_types", None) or ())
-        for i in range(total):
-            windows[i] = get_exaone_attention_window(text_config, i, i >= n)
-
-    config = getattr(model, "model_config", None)
-    for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
-        layer = ref()
-        if hasattr(layer, "attention_window_size"):
-            windows[layer.layer_idx] = layer.attention_window_size
-        elif hasattr(layer, "sliding_window"):
-            windows[layer.layer_idx] = layer.sliding_window
-
-    # Modeling V2 GPT-OSS uses the same mask for prefill and decode.
-    decoder = getattr(model, "model", None)
-    sliding = getattr(decoder, "sliding", None)
-    if isinstance(sliding, (list, tuple)) and hasattr(decoder, "window"):
-        for i, enabled in enumerate(sliding):
-            windows[i] = decoder.window if enabled else None
-    return windows
 
 
 class TriAttentionCompressionManager(TokenEvictionManager):
@@ -174,7 +131,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         for cfg in (model_config, draft_config):
             if (getattr(cfg, "attn_backend", None) or "").upper() == "VANILLA":
                 raise ValueError("TriAttention does not support attn_backend='VANILLA'")
-        self._vanilla_layer = _find_vanilla_layer(model_config, draft_config)
+        self._vanilla_layer = find_vanilla_layer(model_config, draft_config)
         if self._vanilla_layer is not None and (mapping is None or mapping.pp_size == 1):
             raise ValueError(
                 f"TriAttention does not support VANILLA at layer {self._vanilla_layer}"
@@ -187,7 +144,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         # The model describes global KV heads. Cache pools already contain the TP-local heads.
         specs = _get_kv_cache_layer_specs(model_config)
-        self._attention_windows = _resolve_attention_windows(model, text_config, specs)
+        self._attention_windows = resolve_attention_windows(model, text_config, specs)
         heads = getattr(
             text_config, "num_key_value_heads", getattr(text_config, "num_attention_heads", None)
         )
@@ -397,21 +354,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._prepared_generation_batch = scheduled_batch
 
     def on_generation_step_end(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
-        # Overlap can reserve the next batch before the previous batch commits.
-        prepared = self._prepared_generation_batch
-        if prepared is scheduled_batch:
-            self._prepared_generation_batch = None
-        reserved_ids = (
-            {r.py_request_id for r in prepared.generation_requests}
-            if prepared is not None and prepared is not scheduled_batch
-            else ()
-        )
-        active = [
-            req
-            for req in scheduled_batch.generation_requests
-            if req.state not in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
-        ]
-        self.evict(active, reserved_ids=reserved_ids)
+        self._evict_generation_step(scheduled_batch)
 
     def _crossed_eviction_boundary(self, request: "LlmRequest", logical_length: int) -> bool:
         # A resumed request can cross more than one interval.

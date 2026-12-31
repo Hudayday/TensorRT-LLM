@@ -2125,6 +2125,63 @@ def _build_fp4_mla_attention_decode_case(
     return kv_cache_manager, metadata, q_quant_input, kv_lora_rank, qk_rope_head_dim
 
 
+@pytest.mark.skipif(_fp4_mla_triton_unavailable(), reason="requires Triton FP4 MLA")
+def test_fp4_mla_compacted_decode_rope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the FP4 backend entry point with two different page removals."""
+    monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
+    _reset_triton_allocator()
+    manager, metadata, fused_q, rank, dim = _build_fp4_mla_attention_decode_case(
+        seq_lens=[6, 134], num_heads=96, seed=31
+    )
+    try:
+        metadata.max_seq_len = manager.max_seq_len
+        metadata.helix_position_offsets = metadata.helix_is_inactive_rank = None
+        state = metadata.fp4_mla_state
+        logical = state.positions.long() + torch.tensor([128, 256], device="cuda")
+        # Only logical positions rotate. Use opposite signs to catch request swaps.
+        table = torch.zeros(metadata.max_seq_len, dim, 2, device="cuda", dtype=torch.float32)
+        table[..., 0] = 1
+        table[logical, :, 0] = 0
+        table[logical[0], :, 1] = 1
+        table[logical[1], :, 1] = -1
+        q_pe = torch.ones_like(fused_q[..., rank:]).contiguous()
+        latent = torch.full((2, rank + dim), 0.5, device="cuda", dtype=torch.bfloat16)
+
+        class Attention(SimpleNamespace):
+            _fp4_mla_rope_generation = trtllm_backend.TrtllmAttention._fp4_mla_rope_generation
+
+        attn = Attention(
+            is_mla_enable=True,
+            mla_params=SimpleNamespace(),
+            uses_fp4_mla_attention=True,
+            kv_lora_rank=rank,
+            qk_rope_head_dim=dim,
+            rope_params=SimpleNamespace(duplicate_data=True),
+            rotary_cos_sin=table,
+            layer_idx=0,
+            _ensure_rope_table_size=lambda length: None,
+            can_fuse_fp4_mla_q_quant=lambda *args: True,
+            get_fp4_mla_local_layer_idx=lambda observed: 0,
+        )
+        trtllm_backend.TrtllmAttention.mla_rope_generation(
+            attn, fused_q, q_pe, latent, metadata, fuse_fp4_q_quant=True, rope_positions=logical
+        )
+        expected_q = q_pe.clone()
+        expected_q[0, :, ::2] *= -1
+        expected_q[1, :, 1::2] *= -1
+        torch.testing.assert_close(fused_q[..., rank:], expected_q, rtol=0, atol=0)
+        expected_kv = latent.float()
+        expected_kv[:, rank:] = expected_q[:, 0].float() * 0.5
+        stored = _materialize_reference_cache_tokens(
+            metadata, 0, state.batch_indices, state.positions, head_dim=rank + dim
+        )
+        torch.testing.assert_close(stored, expected_kv, rtol=0.25, atol=0.2)
+    finally:
+        torch.cuda.synchronize()
+        _reset_triton_allocator()
+        manager.shutdown()
+
+
 def _fp4_mla_attention_decode_reference(
     metadata: SimpleNamespace,
     q_nope: torch.Tensor,

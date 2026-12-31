@@ -4723,5 +4723,27 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self._prepare_pending_owner_tables()
         return self._csa2_compression.get(owner)
 
+    def set_decode_rope_positions(self, positions: torch.Tensor) -> None:
+        """Keep physical slots and lengths while rotating newly published rows at logical positions."""
+        from .compressor import set_decode_rope_positions
+
+        count = self.num_generations
+        first = self.num_ctx_tokens
+        if self.num_tokens != first + count or positions.numel() < self.num_tokens:
+            raise ValueError("CSA2 compaction requires one logical position per decode request")
+        if self._csa2_pending_owner_tables is not None:
+            self._prepare_pending_owner_tables()
+        singles = []
+        pairs = []
+        for owner, output in self._csa2_compressed_positions.items():
+            batch = self._csa2_compression.get(owner)
+            if batch is None:
+                singles.append(output[-count:])
+            else:
+                pairs.append((output, batch.cu_compressed_lengths[-count - 1 :]))
+        set_decode_rope_positions(
+            positions.reshape(-1)[first : first + count], tuple(singles), tuple(pairs)
+        )
+
     def get_compressed_positions(self, owner: int) -> torch.Tensor:
         return self._csa2_compressed_positions[owner]

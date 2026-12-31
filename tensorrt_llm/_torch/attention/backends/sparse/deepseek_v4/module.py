@@ -1294,8 +1294,13 @@ def forward_sparse_attn(
     if compacted and self.layer_idx == attn_metadata.kv_cache_manager.pp_layers[0]:
         if position_ids is None or position_ids.numel() != num_tokens:
             raise ValueError("DeepSeek-V4 compaction needs one logical position per token")
+        positions = position_ids.reshape(-1).contiguous()
+        if self.kv_cache_dtype == "fp8_ds_mla":
+            # FlashMLA and FlashInfer apply RoPE in the SWA writer. Both share these logical IDs.
+            positions = positions.to(torch.int32)
+            attn_metadata.position_ids = positions
         set_decode_compressor_positions(
-            position_ids.reshape(-1).contiguous(),
+            positions,
             attn_metadata.cu_seq_lens_cuda,
             attn_metadata.cu_new_comp_kv_cuda,
             attn_metadata.compressed_position_ids_cuda,

@@ -2197,6 +2197,7 @@ class TestDeepseekV4CacheManager:
         cold_page_codec_provider: object | None = None,
         host_cache_size: int | None = None,
         max_gpu_total_bytes: int = 0,
+        kv_cache_dtype: str = "auto",
     ) -> Tuple[DeepseekV4CacheManager, DeepSeekV4SparseAttentionConfig]:
         """Helper to create a DeepseekV4CacheManager for testing."""
 
@@ -2218,6 +2219,7 @@ class TestDeepseekV4CacheManager:
             enable_block_reuse=False,
             max_tokens=max_seq_len * max_batch_size,
             event_buffer_max_size=0,
+            dtype=kv_cache_dtype,
             enable_swa_scratch_reuse=enable_swa_scratch_reuse,
             host_cache_size=host_cache_size,
             max_gpu_total_bytes=max_gpu_total_bytes,

@@ -23,15 +23,19 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 from ...pyexecutor.llm_request import LlmRequestState
-from ...pyexecutor.resource_manager import KVCacheCompressionManager
+from ...pyexecutor.resource_manager import KVCacheCompressionManager, cache_keeps_recurrent_state
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
     from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from ...pyexecutor.llm_request import LlmRequest
+    from ...pyexecutor.scheduler import ScheduledRequests
     from ...speculative.interface import SpeculativeDecodingMode
+    from .compaction import DenseKVCompaction, GroupRange, MLAKVCompaction
 
 
 class EvictionRequest(NamedTuple):
@@ -51,7 +55,18 @@ class EvictionRequest(NamedTuple):
 
 EvictionStage = Literal["input", "scoring"]
 Parallelism = Literal["tp", "attention_dp", "pp", "cp"]
-KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla", "glm_kpool", "deepseek_v4"]
+KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla", "glm_kpool", "deepseek_v4", "csa2"]
+LayoutFamily = Literal["dense", "mla"]
+Selection = Literal["shared", "per_head", "per_layer_per_head"]
+Granularity = int | Literal["auto"]
+
+
+class GroupSelection(NamedTuple):
+    """One policy input. Group IDs start at zero in the eligible interval."""
+
+    request: LlmRequest
+    logical_length: int
+    groups: GroupRange
 
 
 @dataclass(frozen=True)
@@ -63,11 +78,53 @@ class EvictionCapabilities:
     supports_disaggregated_serving: bool = False
     supports_independent_draft_kv_cache: bool = False
 
+    # Explicit physical layouts retain the manual interface and its absolute positions.
+    selection: Selection | None = None
+    granularity: Granularity = "auto"
+    layouts: tuple[LayoutFamily, ...] | None = None
+
+    @classmethod
+    def shared_groups(
+        cls,
+        *,
+        granularity: Granularity = "auto",
+        layouts: tuple[LayoutFamily, ...] | None = None,
+        parallelism: tuple[Parallelism, ...] = (),
+        supports_disaggregated_serving: bool = False,
+        supports_independent_draft_kv_cache: bool = False,
+    ) -> EvictionCapabilities:
+        """Select the same groups in all attention layers and heads of a request."""
+        return cls(
+            selection="shared",
+            granularity=granularity,
+            layouts=layouts,
+            parallelism=parallelism,
+            supports_disaggregated_serving=supports_disaggregated_serving,
+            supports_independent_draft_kv_cache=supports_independent_draft_kv_cache,
+        )
+
     def __post_init__(self) -> None:
         unknown = set(self.parallelism).difference(get_args(Parallelism))
         unknown.update(set(self.kv_layouts).difference(get_args(KVLayoutKind)))
+        unknown.update(set(self.layouts or ()).difference(get_args(LayoutFamily)))
         if unknown:
             raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
+        if self.selection is None:
+            if self.granularity != "auto" or self.layouts is not None:
+                raise ValueError("Grouped eviction requires a selection declaration")
+            return
+        if self.selection not in get_args(Selection) or self.kv_layouts:
+            raise ValueError("Use a logical selection or explicit kv_layouts, never both")
+        if self.layouts is not None and not self.layouts:
+            raise ValueError("Declare at least one layout family")
+        if self.selection != "shared" and self.layouts and "mla" in self.layouts:
+            raise ValueError("MLA requires shared selection")
+        if self.granularity != "auto":
+            from .compaction.batch import check_granularity
+
+            if self.granularity is None:
+                raise ValueError("Grouped eviction needs an integer granularity or 'auto'")
+            check_granularity(self.granularity)
 
     def validate(
         self,
@@ -107,9 +164,12 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
         return "dense_kv"
     if manager.kv_factor != 1:
         raise ValueError(f"Unknown KV cache factor {manager.kv_factor}")
+    from ...attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
     from ...attention.backends.sparse.deepseek_v4.cache_manager import DeepseekV4CacheManager
     from ...attention.backends.sparse.glm_kpool.cache_manager import Glm5NextCacheManager
 
+    if isinstance(manager, CSA2CacheManager):
+        return "csa2"
     if isinstance(manager, DeepseekV4CacheManager):
         return "deepseek_v4"
     if isinstance(manager, Glm5NextCacheManager):
@@ -120,6 +180,25 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
     return "sparse_mla" if indexed else "mla"
 
 
+def _check_cache_lifetime(cache: KVCacheManagerV2) -> None:
+    """Reject caches that can retain other copies or advance a separate history."""
+    if cache.mixed_precision_high_layers:
+        raise ValueError("Eviction requires a single active precision tier")
+    if cache._sparse_kv_offload is not None or getattr(cache, "_enable_kv_cache_offload", False):
+        raise ValueError("Eviction cannot move host-backed sparse offload pages")
+    if getattr(cache, "has_standalone_draft_cache", False) or getattr(
+        cache, "_is_dflash_draft", False
+    ):
+        raise ValueError("Eviction cannot shorten an independent draft history")
+    if cache_keeps_recurrent_state(cache) and (
+        cache.max_total_draft_tokens
+        or getattr(cache, "spec_config", None) is not None
+        or cache.draft_layer_ids
+        or cache.is_draft
+    ):
+        raise ValueError("Eviction does not support hybrid speculative decoding")
+
+
 class TokenEvictionManager(KVCacheCompressionManager):
     """Collect confirmed KV ranges and commit the positions that the policy retains."""
 
@@ -128,11 +207,18 @@ class TokenEvictionManager(KVCacheCompressionManager):
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     # Target and draft slots that KVCM could not reclaim while a request was suspended.
     _unreclaimed_slots: dict[int, tuple[int, int]] | None = None
+    _prepared_generation_batch: ScheduledRequests | None = None
+    _group_compaction: DenseKVCompaction | MLAKVCompaction | None = None
+    # Bound memory independently of the scheduler batch size.
+    max_requests_per_round: int = 1
+    max_keep_groups: int | None = None
 
     def bind_kv_cache_managers(
         self,
         kv_cache_manager: KVCacheManagerV2,
         draft_kv_cache_manager: KVCacheManagerV2 | None = None,
+        *,
+        model: object | None = None,
     ) -> None:
         """Check the actual caches before changing their history ownership."""
         mapping = kv_cache_manager.mapping
@@ -142,21 +228,108 @@ class TokenEvictionManager(KVCacheCompressionManager):
             has_independent_draft_kv_cache=draft_kv_cache_manager is not None,
             cross_rank_stages=self.cross_rank_stages,
         )
+        grouped = self.capabilities.selection is not None
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
             if cache is None:
                 continue
-            layout = kv_layout_kind(cache)
-            if layout not in self.capabilities.kv_layouts:
-                raise NotImplementedError(f"Unsupported {role} KV layout: {layout}")
-            # The request page snapshot gathers only beam zero.
-            if cache.max_beam_width > 1:
+            _check_cache_lifetime(cache)
+            if not grouped:
+                layout = kv_layout_kind(cache)
+                if layout not in self.capabilities.kv_layouts:
+                    raise NotImplementedError(f"Unsupported {role} KV layout: {layout}")
+            if cache.max_beam_width != 1:
                 raise ValueError(f"{role} KV compaction requires max_beam_width=1")
+
+        buffers = mover = None
+        if grouped:
+            from ..buffers import KVCCBuffers
+            from .compaction.binding import bind_group_compaction
+
+            if not self.config.changes_physical_kv_length:
+                raise ValueError("Group eviction requires changes_physical_kv_length=True")
+            if type(self).select is TokenEvictionManager.select:
+                raise ValueError("A grouped policy must implement select(batch, out)")
+            buffers = KVCCBuffers()
+            mover = bind_group_compaction(
+                self, buffers, kv_cache_manager, draft_kv_cache_manager, model
+            )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
+        if buffers is not None:
+            self.kvcc_buffers = buffers
+            self._group_compaction = mover
         self._unreclaimed_slots = {} if kv_cache_manager.max_total_draft_tokens else None
 
     def unbind_kv_cache_managers(self) -> None:
+        if self._group_compaction is not None:
+            self._group_compaction.last_use.synchronize()
+            self._group_compaction = None
+        self._prepared_generation_batch = None
         self._unreclaimed_slots = None
         super().unbind_kv_cache_managers()
+
+    def select(self, batch: Sequence[GroupSelection], out: torch.Tensor) -> Sequence[int]:
+        """Fill out[request, decision, :] with increasing relative IDs. Return host counts."""
+        raise NotImplementedError
+
+    def on_generation_step_begin(self, scheduled_batch: ScheduledRequests, **kwargs) -> None:
+        if self._group_compaction is not None:
+            self._prepared_generation_batch = scheduled_batch
+
+    def on_generation_step_end(self, scheduled_batch: ScheduledRequests, **kwargs) -> None:
+        if self._group_compaction is None:
+            return
+        self._evict_generation_step(scheduled_batch)
+
+    def _evict_generation_step(self, scheduled_batch: ScheduledRequests) -> None:
+        # Overlap can reserve the next batch before the previous batch commits.
+        prepared = self._prepared_generation_batch
+        if prepared is scheduled_batch:
+            self._prepared_generation_batch = None
+        reserved_ids = (
+            {r.py_request_id for r in prepared.generation_requests}
+            if prepared is not None and prepared is not scheduled_batch
+            else ()
+        )
+        active = [
+            req
+            for req in scheduled_batch.generation_requests
+            if req.state not in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
+        ]
+        self.evict(active, reserved_ids=reserved_ids)
+
+    def evict(self, requests: Sequence[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
+        """Run the bound selector and mover after the confirmed generation step."""
+        from ..buffers import use_buffers
+
+        mover = self._group_compaction
+        if mover is None:
+            raise RuntimeError("Group eviction requires a bound selection policy")
+        candidates = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
+        if not candidates:
+            return
+        capacity = mover.max_requests_per_round
+        rows = mover.kept_positions.view(capacity, -1, mover.position_capacity)
+        target = self.kv_cache_manager
+        draft = self.draft_kv_cache_manager
+        for start in range(0, len(candidates), capacity):
+            batch = []
+            inputs = []
+            for item in candidates[start : start + capacity]:
+                groups = mover.groups(item)
+                if groups.count:
+                    inputs.append(GroupSelection(item.request, item.logical_length, groups))
+                    batch.append(item)
+            if not batch:
+                continue
+            try:
+                with use_buffers(mover.last_use, consumer=target._stream) as stream:
+                    counts = self.select(inputs, rows[: len(batch)])
+                    destinations = mover.prepare_groups(batch, stream, counts)
+                    mover.compact(len(batch))
+            finally:
+                if draft is not None and draft._stream != target._stream:
+                    draft._stream.wait_event(mover.last_use)
+            self.commit_eviction(batch, destinations)
 
     def on_request_init(self, request: LlmRequest, **kwargs) -> None:
         self._clear_eviction_state(request.py_request_id)

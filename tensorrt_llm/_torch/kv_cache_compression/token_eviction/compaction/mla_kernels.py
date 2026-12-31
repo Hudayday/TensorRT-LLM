@@ -30,13 +30,16 @@ def _compact_mla(
     # positions put every source at or after its destination. Read each tile
     # before writing it and process tiles in order, including the tail.
     request = tl.program_id(0)
-    plane = planes + tl.program_id(1) * 6
+    plane = planes + tl.program_id(1) * 9
     base = tl.load(plane).to(tl.pointer_type(tl.int32))
     stride = tl.load(plane + 1)
     width = tl.load(plane + 2)
     pool = tl.load(plane + 3)
     ratio = tl.load(plane + 4).to(tl.int32)
     window = tl.load(plane + 5).to(tl.int32)
+    segment = tl.load(plane + 6).to(tl.int32)
+    gap = tl.load(plane + 7)
+    partial = tl.load(plane + 8).to(tl.int32)
     table = slots + pool * POOL_STRIDE + request * ROW_STRIDE
     prefix = tl.load(prefixes + request)
     length = tl.load(lengths + request)
@@ -54,15 +57,17 @@ def _compact_mla(
         group_rows = GROUP // ratio
         tail_start = ((length - PROTECTED) // GROUP) * GROUP
         selected = (tail_start - prefix - removed) // ratio
-        total = total // ratio
+        # A partially written opaque page already owns KV. Compressor rows
+        # become valid only when all contributing tokens have arrived.
+        total = (total + partial * (ratio - 1)) // ratio
         prefix = prefix // ratio
         page_rows = PAGE_SIZE // ratio
         tail_start = tail_start // ratio
         if window > 0:
             # Live SWA and compressor state slide as one contiguous suffix.
-            tail_start = length - window
-            total = total + prefix + removed - tail_start
-            prefix = tail_start - removed
+            tail_start = (length - window) // ratio
+            total = total + prefix + removed // ratio - tail_start
+            prefix = tail_start - removed // ratio
             selected = 0
     else:
         page_rows = PAGE_SIZE
@@ -87,6 +92,9 @@ def _compact_mla(
         dst_slot = tl.load(table + dst // page_rows, mask=valid, other=0)
         src_base = src_slot * stride + (src % page_rows) * width
         dst_base = dst_slot * stride + (dst % page_rows) * width
+        if gap:
+            src_base += (src % page_rows) // segment * gap
+            dst_base += (dst % page_rows) // segment * gap
         mask = valid[:, None] & (columns[None, :] < width)
         values = tl.load(base + src_base[:, None] + columns[None, :], mask=mask, other=0)
         tl.debug_barrier()

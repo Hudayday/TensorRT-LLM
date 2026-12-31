@@ -265,6 +265,14 @@ def apply_rope_and_append_swa(
     head_dim = attn.mla_params.kv_lora_rank + attn.mla_params.qk_rope_head_dim
     q_view = q.view(num_tokens, attn.num_heads, head_dim)
     if apply_rope:
+        # Only the rotary phase follows the original sequence. append_swa uses physical KV slots.
+        if (
+            start_idx >= metadata.num_ctx_tokens
+            and metadata.kv_cache_manager.kv_compression_manages_history
+        ):
+            if metadata.position_ids is None or metadata.position_ids.numel() < end_idx:
+                raise ValueError("DeepSeek-V4 footer-scale decode requires logical positions")
+            positions = metadata.position_ids[start_idx:end_idx]
         torch.ops.trtllm.mla_rope_inplace(
             q_view,
             positions,

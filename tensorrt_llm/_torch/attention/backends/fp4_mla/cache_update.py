@@ -769,6 +769,7 @@ def _scatter_fp4_mla_kv_cache_2d_generation(
     q_sf_out: torch.Tensor,
     v_packed_base: Optional[torch.Tensor],
     v_page_offset: int,
+    rope_positions: Optional[torch.Tensor],
     helix_position_offsets: Optional[torch.Tensor],
     helix_is_inactive_rank: Optional[torch.Tensor],
 ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -1001,6 +1002,7 @@ def _scatter_fp4_mla_kv_cache_2d_generation(
             q_sf_output,
             kv_lens_gen,
             gen_lens_gen,
+            rope_positions if rope_positions is not None else kv_lens_gen,
             helix_position_offsets,
             helix_local_slots,
             helix_is_inactive_rank,
@@ -1042,6 +1044,7 @@ def _scatter_fp4_mla_kv_cache_2d_generation(
             K_RESIDUAL_D=FP4_MLA_K_RESIDUAL_DIM,
             STORE_K_RESIDUAL=store_k_residual,
             FUSE_ROPE_CACHE_STORE=True,
+            USE_LOGICAL_POSITIONS=rope_positions is not None,
             USE_HELIX=use_helix,
             USE_HELIX_LOCAL_SLOTS=use_helix_local_slots,
             WRITE_V_PACKED=write_v_packed,
@@ -1115,6 +1118,7 @@ def scatter_fp4_mla_kv_cache(
     q_pe: Optional[torch.Tensor] = None,
     q_rope_out: Optional[torch.Tensor] = None,
     q_quant_input: Optional[torch.Tensor] = None,
+    rope_positions: Optional[torch.Tensor] = None,
     helix_position_offsets: Optional[torch.Tensor] = None,
     helix_is_inactive_rank: Optional[torch.Tensor] = None,
     q_context: Optional[torch.Tensor] = None,
@@ -1146,8 +1150,21 @@ def scatter_fp4_mla_kv_cache(
     The context kernel also stores the final incomplete tile in the BF16 HP
     pool. When ``q_quant_input`` is supplied, the generation kernel also emits
     backend-ready residual FP4 Q. The return value reports whether the current
-    phase updated the HP pool.
+    phase updated the HP pool. For single-token decode after compaction,
+    ``rope_positions`` selects the rotation of Q and K independently of
+    the physical KV and HP ring write positions.
     """
+    if rope_positions is not None and (
+        phase != "generation"
+        or helix_position_offsets is not None
+        or helix_is_inactive_rank is not None
+        or rope_positions.shape != (latent_cache.shape[0],)
+        or rope_positions.device != latent_cache.device
+        or rope_positions.dtype != torch.int32
+        or not rope_positions.is_contiguous()
+        or latent_cache.shape[0] != metadata.num_seqs - metadata.num_contexts
+    ):
+        raise ValueError("FP4 MLA needs one logical RoPE position per non-Helix decode request")
     if phase == "context":
         if any(arg is not None for arg in (q_pe, q_rope_out, q_quant_input)):
             raise ValueError("FP4 MLA context cache update does not accept generation Q tensors.")
@@ -1345,6 +1362,7 @@ def scatter_fp4_mla_kv_cache(
         q_sf_out=q_sf_out,
         v_packed_base=v_packed_base,
         v_page_offset=v_page_offset,
+        rope_positions=rope_positions,
         helix_position_offsets=helix_position_offsets,
         helix_is_inactive_rank=helix_is_inactive_rank,
     )

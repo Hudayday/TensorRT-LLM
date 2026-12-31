@@ -5820,6 +5820,16 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # kernel reads it.
         self._ensure_rope_table_size(metadata.max_seq_len)
 
+        # Rotate Q and K at explicit positions while appending at
+        # physical KV lengths. Helix already supplies its own global positions.
+        if rope_positions is not None:
+            if (rope_positions.shape != (latent_cache.shape[0], )
+                    or rope_positions.device != latent_cache.device
+                    or metadata.helix_position_offsets is not None
+                    or kv_norm_weight is not None):
+                raise ValueError("Invalid explicit MLA decode positions")
+            rope_positions = rope_positions.to(torch.int32).contiguous()
+
         if self.uses_fp4_mla_attention:
             if latent_write_target is not None:
                 raise NotImplementedError(
@@ -5831,6 +5841,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 latent_cache,
                 metadata,
                 fuse_q_quant=fuse_fp4_q_quant,
+                rope_positions=rope_positions,
             )
             return
 
@@ -5838,16 +5849,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         assert cu_kv_seqlens is not None
         assert fmha_scheduler_counter is not None
 
-        # The native op can rotate at explicit positions while appending at
-        # physical KV lengths. Helix already supplies its own global positions.
-        if rope_positions is not None:
-            if (rope_positions.shape != (latent_cache.shape[0], )
-                    or rope_positions.device != latent_cache.device
-                    or metadata.helix_position_offsets is not None
-                    or kv_norm_weight is not None):
-                raise ValueError("Invalid explicit MLA decode positions")
-            rope_positions = rope_positions.to(torch.int32).contiguous()
-        else:
+        if rope_positions is None:
             rope_positions = metadata.helix_position_offsets
         helix_tensor_params = [rope_positions, metadata.helix_is_inactive_rank]
         if latent_write_target is not None:
@@ -6018,6 +6020,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         metadata: TrtllmAttentionMetadata,
         *,
         fuse_q_quant: bool = False,
+        rope_positions: Optional[torch.Tensor] = None,
     ) -> None:
         """Apply fused generation RoPE, Q quantization, and cache update."""
         assert self.kv_lora_rank is not None
@@ -6063,6 +6066,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             q_pe=q_pe,
             q_rope_out=fused_q[..., self.kv_lora_rank:],
             q_quant_input=fused_q,
+            rope_positions=rope_positions,
             helix_position_offsets=metadata.helix_position_offsets,
             helix_is_inactive_rank=metadata.helix_is_inactive_rank,
         )

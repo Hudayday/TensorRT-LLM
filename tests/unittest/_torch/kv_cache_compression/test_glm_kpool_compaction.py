@@ -44,7 +44,7 @@ class _Pools(TokenEvictionManager):
         return True
 
 
-def _manager(packed: bool) -> Glm5NextCacheManager:
+def _manager(packed: bool, replay: bool) -> Glm5NextCacheManager:
     config = ModelConfig()
     config.pretrained_config = SimpleNamespace(
         kv_lora_rank=512, qk_rope_head_dim=0, index_head_dim=128, index_kpool=4
@@ -69,7 +69,12 @@ def _manager(packed: bool) -> Glm5NextCacheManager:
             dtype=torch.bfloat16,
             mamba_ssm_cache_dtype=torch.float32,
         ),
-        kv_cache_config=KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
+        kda_2fp4_replay=replay,
+        kv_cache_config=KvCacheConfig(
+            max_tokens=1024,
+            enable_block_reuse=False,
+            mamba_state_config={"kda_2fp4_replay": replay},
+        ),
         layer_mask=attention,
         tokens_per_block=128,
         max_seq_len=256,
@@ -144,9 +149,19 @@ def test_glm_rejects_ambiguous_index_pages_and_kda_replay() -> None:
         build_glm_kpool_layout(manager)
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["token-rows", "pool-keys-first"])
-def test_glm_kpool_moves_whole_groups_and_keeps_state(packed: bool) -> None:
-    manager = _manager(packed)
+@pytest.mark.parametrize(
+    "packed,replay",
+    [(False, False), (True, False), (False, True)],
+    ids=["token-rows", "pool-keys-first", "kda-2fp4"],
+)
+def test_glm_kpool_moves_whole_groups_and_keeps_state(packed: bool, replay: bool) -> None:
+    if replay:
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from tensorrt_llm._utils import get_sm_version, is_sm_100f
+
+        if not IS_CUTLASS_DSL_AVAILABLE or not is_sm_100f(get_sm_version()):
+            pytest.skip("KDA 2FP4 needs SM100/103 and CUTLASS DSL")
+    manager = _manager(packed, replay)
     requests = []
     try:
         requests = manager.add_dummy_requests([17], [151])
@@ -174,7 +189,16 @@ def test_glm_kpool_moves_whole_groups_and_keeps_state(packed: bool) -> None:
         assert state_slot is not None
         state = manager.mamba_layer_cache(0)
         state.conv[state_slot].fill_(5)
-        state.temporal[state_slot].fill_(-7)
+        state.temporal[state_slot].fill_(7)
+        history = replay_slot = None
+        if replay:
+            from tensorrt_llm._torch.modules.kimi_kda.cache_manager import Kda2Fp4LayerCache
+
+            assert isinstance(state, Kda2Fp4LayerCache) and state.history is not None
+            history = state.history
+            replay_slot = manager.get_replay_state_indices([17])[0]
+            history.length[replay_slot].fill_(3)
+            history.k[replay_slot, :, :3].fill_(5)
         checks = []
         for layer in (1, 2):
             latent, pairs, pooled = _fields(manager, layer, packed)
@@ -192,7 +216,7 @@ def test_glm_kpool_moves_whole_groups_and_keeps_state(packed: bool) -> None:
         assert live.capacity == 19 and live.history_length == 5
         assert manager.get_batch_slot_tables([17])[0] == pages[:1]
         assert manager.get_request_state_slot(17, manager.ssm_layer_group_id) == state_slot
-        assert state.conv[state_slot].eq(5).all() and state.temporal[state_slot].eq(-7).all()
+        assert state.conv[state_slot].eq(5).all() and state.temporal[state_slot].eq(7).all()
         for actual, expected in checks:
             assert torch.equal(actual, expected)
         if not packed:
@@ -200,7 +224,12 @@ def test_glm_kpool_moves_whole_groups_and_keeps_state(packed: bool) -> None:
             _complete_tail(manager, pages[0])
         assert live.resize(151, None)
         assert manager.get_request_state_slot(17, manager.ssm_layer_group_id) == state_slot
-        assert state.conv[state_slot].eq(5).all() and state.temporal[state_slot].eq(-7).all()
+        assert state.conv[state_slot].eq(5).all() and state.temporal[state_slot].eq(7).all()
+        if replay:
+            assert history is not None and replay_slot is not None
+            assert manager.get_replay_state_indices([17])[0] == replay_slot
+            assert int(history.length[replay_slot]) == 3
+            assert history.k[replay_slot, :, :3].eq(5).all()
         policy.unbind_kv_cache_managers()
     finally:
         for request in requests or []:

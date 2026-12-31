@@ -45,7 +45,9 @@ def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
     raise NotImplementedError("KV compression can release pages published to the KV connector")
 
 
-def bind_compression_manager(manager, mapping, target, draft) -> None:
+def bind_compression_manager(
+    manager, mapping, target, draft, *, model=None, spec_config=None
+) -> None:
     """Bind the registered instance. Publish history ownership after all ranks succeed."""
     if not isinstance(manager, KVCacheCompressionManager):
         manager.bind_kv_cache_managers(target, draft)
@@ -53,13 +55,39 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
 
     # All ranks register the manager. Only some may exchange data during inference.
     group = Distributed.get(mapping) if mapping.world_size > 1 else None
+    contract = None
     failed = True
     try:
         try:
             if manager._binding_state == "bound":
                 manager.unbind_kv_cache_managers()
             manager._binding_state = "binding"
-            manager.bind_kv_cache_managers(target, draft)
+            from .token_eviction.manager import TokenEvictionManager
+
+            if (
+                isinstance(manager, TokenEvictionManager)
+                and manager.capabilities.selection is not None
+            ):
+                if (
+                    spec_config is not None
+                    and spec_config.spec_dec_mode not in manager.supported_speculative_modes
+                ):
+                    raise ValueError(
+                        f"Unsupported eviction speculative mode {spec_config.spec_dec_mode}"
+                    )
+                manager.bind_kv_cache_managers(target, draft, model=model)
+                mover = manager._group_compaction
+                if mover is None:
+                    raise RuntimeError("Grouped eviction did not bind a mover")
+                contract = (
+                    manager.capabilities.selection,
+                    mover.granularity,
+                    mover.protected_tokens,
+                    mover.max_requests_per_round,
+                    mover.position_capacity,
+                )
+            else:
+                manager.bind_kv_cache_managers(target, draft)
             failed = False
         finally:
             if group is not None:
@@ -69,6 +97,10 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
                     flag = torch.tensor(flag, device="cpu")
                 if group.allreduce(flag, op=ReduceOp.MAX) and not failed:
                     raise RuntimeError("KV compression binding failed on another rank")
+        if group is not None and contract is not None:
+            # Peers must agree on the physical length after every shared decision.
+            if any(other != contract for other in group.allgather(contract)):
+                raise ValueError("Ranks disagree on the eviction selection or group geometry")
         manager._binding_state = "bound"
         manager._set_history_ownership(manager.config.changes_physical_kv_length)
     except BaseException:

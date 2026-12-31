@@ -26,6 +26,39 @@ _N_BLOCK = 16
 LOWM_MAX_ROWS = 64
 
 
+@triton.jit
+def _decode_rope_positions(logical, singles, pairs, count, BLOCK: tl.constexpr):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < count
+    pos = tl.load(logical + row, valid, 0)
+    for i in tl.static_range(len(singles)):
+        tl.store(singles[i] + row, pos, valid)
+    for i in tl.static_range(len(pairs)):
+        output, cumulative = pairs[i]
+        start = tl.load(cumulative + row, valid, 0)
+        end = tl.load(cumulative + row + 1, valid, 0)
+        # Only the second token publishes the pair. Round down for graph padding rows.
+        tl.store(output + start, pos // 2 * 2, valid & (end > start))
+
+
+def set_decode_rope_positions(
+    logical: torch.Tensor,
+    singles: tuple[torch.Tensor, ...],
+    pairs: tuple[tuple[torch.Tensor, torch.Tensor], ...],
+) -> None:
+    """Update the GLOBAL and INDEX RoPE inputs for one token per generation request.
+
+    The int32 logical positions and unpooled outputs cover only generation rows.
+    Each pooled owner supplies its full output and the generation slice of its
+    cumulative group counts. Those counts include the preceding context groups.
+    """
+    count = logical.numel()
+    if count:
+        _decode_rope_positions[(triton.cdiv(count, 128),)](
+            logical.contiguous(), singles, pairs, count, BLOCK=128
+        )
+
+
 def bf16_projection(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``linear(x)`` of a bias-free BF16 projection; in decode graphs, steps of up to
     ``LOWM_MAX_ROWS`` rows run the small-M kernel (FP32 accumulation rounded to BF16 once, in

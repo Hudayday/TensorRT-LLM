@@ -8,34 +8,23 @@ from types import SimpleNamespace
 import pytest
 import torch
 from _torch.attention.sparse.deepseek_v4 import test_deepseek_v4_cache_manager as dsv4
-from utils.util import skip_pre_blackwell
+from utils.util import skip_pre_blackwell, skip_pre_hopper
 
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import footer_scale_kv
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import (
     DeepseekV4CacheManager,
 )
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
     DeepseekV4AttentionType as Kind,
 )
-from tensorrt_llm._torch.kv_cache_compression.buffers import use_buffers
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-    MLAKVCompaction,
     build_mla_layout,
-)
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
-    EvictionCapabilities,
-    TokenEvictionManager,
+    deepseek_v4,
 )
 from tensorrt_llm.bindings import DataType
 
 from .conftest import make_request
-
-
-class _GroupedPolicy(TokenEvictionManager):
-    capabilities = EvictionCapabilities(kv_layouts=("deepseek_v4",))
-
-    def should_evict(self, request: object, source_length: int) -> bool:
-        return True
-
+from .test_auto_eviction import RandomEviction
 
 _REQUEST = 17
 _GROUP = 128
@@ -69,13 +58,87 @@ def _rows(
     return field[indices, [i % field.size(1) for i in ids]]
 
 
-@skip_pre_blackwell
+def _footer_rows(
+    cache: DeepseekV4CacheManager,
+    layer: int,
+    kind: Kind,
+    ids: list[int],
+    swa_page_size: int,
+    *,
+    initialize: bool = False,
+) -> torch.Tensor:
+    """Use the backend writer and reader with KVCM's layer-specific page IDs."""
+    data = cache.get_buffers(layer, kind)
+    block = data.shape[1]
+    page = swa_page_size if kind == Kind.SWA else block
+    pages = cache.get_cache_indices(_REQUEST, layer, kind)
+    slots = [pages[i // block] * block + i % block for i in ids]
+    assert min(slots) >= 0
+    loc = torch.tensor(slots, device=data.device, dtype=torch.int32)
+    pool = data.view(-1, page * footer_scale_kv.TOKEN_BYTES)
+    if initialize:
+        # Vary the seven scales independently across tiles and tokens.
+        scales = torch.randint(-8, 8, (len(ids), 8), device=data.device).float().exp2()
+        rows = torch.randn((len(ids), 512), device=data.device) * scales.repeat_interleave(64, 1)
+        footer_scale_kv.quant_scatter(pool, loc, rows.bfloat16(), page_size=page)
+    with torch.compiler.set_stance("force_eager"):
+        return footer_scale_kv.dequant_gather(pool, loc, page_size=page)
+
+
+def _check_footer_append(cache: DeepseekV4CacheManager, page_size: int) -> None:
+    """Apply the original rotary phase to a mixed batch's first decode row after eviction."""
+    logical = _LENGTH + 1
+    physical = logical - _GROUP
+    assert cache.kv_cache_map[_REQUEST].resize(physical + 1, None)
+    pages = cache.get_cache_indices(_REQUEST, 0, Kind.SWA)
+    table = torch.tensor([pages], device="cuda", dtype=torch.int32)
+    metadata = SimpleNamespace(
+        kv_cache_manager=cache,
+        num_ctx_tokens=1,
+        position_ids=torch.tensor([0, logical], device="cuda", dtype=torch.int32),
+        token_positions_cuda=torch.tensor([0, physical], device="cuda", dtype=torch.int32),
+        req_idx_per_token=torch.zeros(2, device="cuda", dtype=torch.int32),
+        sliding_block_tables={(0, Kind.SWA.value): table},
+        sparse_mla_base_ptrs={1: cache.swa_pool_ptr},
+        swa_buffer_ptrs={0: cache.swa_pool_ptr},
+    )
+    attention = SimpleNamespace(
+        layer_idx=0, num_heads=1, mla_params=SimpleNamespace(kv_lora_rank=448, qk_rope_head_dim=64)
+    )
+    cos_sin = torch.zeros((logical + 1, 2, 32), device="cuda", dtype=torch.float32)
+    cos_sin[:, 0] = 1
+    cos_sin[logical, 0] = -1
+    q = torch.ones((1, 512), device="cuda", dtype=torch.bfloat16)
+    latent = q.clone()
+    expected = q.clone()
+    expected[:, 448:] = -1
+    footer_scale_kv.apply_rope_and_append_swa(
+        attention, metadata, q, latent, 1, 2, cos_sin, False, page_size=page_size
+    )
+    assert torch.equal(q, expected)
+    assert torch.equal(_footer_rows(cache, 0, Kind.SWA, [physical], page_size), expected)
+
+
+@skip_pre_hopper
 @pytest.mark.parametrize(
-    "page_size,dtype,index_dtype",
-    [(128, DataType.FP8, "fp8"), (256, DataType.NVFP4, "fp4")],
+    "page_size,dtype,index_dtype,footer_sm",
+    [
+        pytest.param(128, DataType.FP8, "fp8", None, marks=skip_pre_blackwell),
+        pytest.param(256, DataType.NVFP4, "fp4", None, marks=skip_pre_blackwell),
+        (128, DataType.FP8, "fp8", 90),
+        (256, DataType.FP8, "fp8", 90),
+        (256, DataType.FP8, "fp8", 120),
+    ],
 )
-def test_deepseek_v4_compaction(page_size: int, dtype: DataType, index_dtype: str) -> None:
+def test_deepseek_v4_compaction(
+    page_size: int, dtype: DataType, index_dtype: str, footer_sm: int | None, monkeypatch
+) -> None:
     """Drop group five, keep groups four and six, then append the untouched tail."""
+    # Exercise both packing geometries without dispatching an architecture-specific FMHA.
+    if footer_sm is not None:
+        monkeypatch.setattr(deepseek_v4, "get_sm_version", lambda: footer_sm)
+        monkeypatch.setattr(dsv4.deepseek_v4_cache, "get_sm_version", lambda: footer_sm)
+    swa_page = page_size if footer_sm == 90 else footer_scale_kv.PAGE_SIZE
     cache, _ = dsv4.TestDeepseekV4CacheManager()._create_deepseek_v4_cache_manager(
         tokens_per_block=page_size,
         max_batch_size=1,
@@ -84,9 +147,10 @@ def test_deepseek_v4_compaction(page_size: int, dtype: DataType, index_dtype: st
         dtype=dtype,
         compressor_dtype=DataType.FLOAT,
         indexer_k_dtype=index_dtype,
+        kv_cache_dtype="fp8_ds_mla" if footer_sm is not None else "auto",
         enable_swa_scratch_reuse=False,
     )
-    policy = _GroupedPolicy(SimpleNamespace(changes_physical_kv_length=True))
+    policy = RandomEviction()
     allocated = []
     try:
         allocated = cache.add_dummy_requests(
@@ -107,16 +171,8 @@ def test_deepseek_v4_compaction(page_size: int, dtype: DataType, index_dtype: st
 
         with pytest.raises(ValueError):
             build_mla_layout(cache, granularity=4)
-        caches = [(cache, build_mla_layout(cache, granularity=_GROUP))]
-        keep = torch.tensor([[0, 2]], dtype=torch.int32, device="cuda")
-        buffers = policy.kvcc_buffers
-        MLAKVCompaction.reserve(buffers, caches, 2, 1, 1)
-        buffers.allocate(keep.device)
-        mover = MLAKVCompaction(buffers, caches, keep)
-        groups = mover.groups(batch[0])
-        assert (groups.start, groups.count) == (4 * _GROUP, 3)
-
         expected = []
+        packed = []
         for layer, ratio in enumerate(_RATIOS):
             for kind in Kind:
                 if (layer, kind) not in cache._layer_attn_to_layer_id:
@@ -133,6 +189,10 @@ def test_deepseek_v4_compaction(page_size: int, dtype: DataType, index_dtype: st
                     window = 8 if ratio == 4 and kind != Kind.SWA else 128
                     source = list(range(_LENGTH - window, _LENGTH + 1))
                     target = [i - _GROUP for i in source]
+                if footer_sm is not None and kind in (Kind.SWA, Kind.COMPRESS):
+                    reference = _footer_rows(cache, layer, kind, source, swa_page, initialize=True)
+                    packed.append((layer, kind, target, reference))
+                    continue
                 for field in _fields(cache, layer, kind):
                     pages = cache.get_cache_indices(_REQUEST, layer, kind)
                     active = [page for page in pages[: live.num_blocks] if page >= 0]
@@ -148,15 +208,19 @@ def test_deepseek_v4_compaction(page_size: int, dtype: DataType, index_dtype: st
                     )
 
         initial_blocks = live.num_blocks
-        with use_buffers(mover.last_use, consumer=cache._stream) as stream:
-            destinations = mover.prepare_groups(batch, stream, keep_counts=[2])
-            mover.compact(len(batch))
-        policy.commit_eviction(batch, destinations)
+        policy.evict([request], reserved_ids={_REQUEST})
         assert request.py_num_compressed_tokens == _GROUP
         assert live.capacity == _LENGTH + 1 - _GROUP
         assert live.num_blocks == initial_blocks - 1
         for layer, kind, field, target, reference in expected:
             assert torch.equal(_rows(cache, layer, kind, field, target), reference), (layer, kind)
+        for layer, kind, target, reference in packed:
+            assert torch.equal(_footer_rows(cache, layer, kind, target, swa_page), reference), (
+                layer,
+                kind,
+            )
+        if footer_sm is not None:
+            _check_footer_append(cache, swa_page)
     finally:
         policy.unbind_kv_cache_managers()
         for req in allocated or []:

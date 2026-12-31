@@ -157,6 +157,7 @@ class CompactionBatch:
             raise ValueError("Position rows must be a matrix on the KV device")
         if kept_positions.dtype != torch.int32 or not kept_positions.is_contiguous():
             raise ValueError("Expected contiguous int32 position rows")
+        self.kept_positions = kept_positions
         self.position_capacity = kept_positions.shape[1]
         self.max_requests_per_round = request_capacity
         self.metadata_device = rows = buffers["move_metadata_device"].zero_()
