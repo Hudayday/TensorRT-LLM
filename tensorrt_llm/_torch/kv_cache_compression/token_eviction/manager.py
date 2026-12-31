@@ -51,7 +51,7 @@ class EvictionRequest(NamedTuple):
 
 EvictionStage = Literal["input", "scoring"]
 Parallelism = Literal["tp", "attention_dp", "pp", "cp"]
-KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla"]
+KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla", "glm_kpool", "deepseek_v4"]
 
 
 @dataclass(frozen=True)
@@ -107,6 +107,13 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
         return "dense_kv"
     if manager.kv_factor != 1:
         raise ValueError(f"Unknown KV cache factor {manager.kv_factor}")
+    from ...attention.backends.sparse.deepseek_v4.cache_manager import DeepseekV4CacheManager
+    from ...attention.backends.sparse.glm_kpool.cache_manager import Glm5NextCacheManager
+
+    if isinstance(manager, DeepseekV4CacheManager):
+        return "deepseek_v4"
+    if isinstance(manager, Glm5NextCacheManager):
+        return "glm_kpool"
     indexed = any(
         manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY) for i in manager.pp_layers
     )

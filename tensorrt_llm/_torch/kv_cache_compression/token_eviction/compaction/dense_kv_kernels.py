@@ -42,6 +42,9 @@ def _pack_move_sources_kernel(
     swa_move_offsets,
     swa_move_indices,
     selected_counts,
+    prefixes,
+    GRANULARITY: tl.constexpr,
+    PROTECTED: tl.constexpr,
     KEEP_COUNT: tl.constexpr,
     DECISION_ROWS: tl.constexpr,
     MOVE_CAPACITY: tl.constexpr,
@@ -55,7 +58,11 @@ def _pack_move_sources_kernel(
     kept tokens then the protected tail; SWA rows emit the latest window
     (ascending order: the native copy moves in place)."""
     BROADCAST: tl.constexpr = DECISION_ROWS == 1
-    request = tl.program_id(0)
+    # Group expansion can cover many tokens. Tile the packing work without
+    # unrolling one copy of the kernel for each group of 256 tokens.
+    TILES: tl.constexpr = tl.cdiv(MOVE_CAPACITY, BLOCK) if GRANULARITY else 1
+    request = tl.program_id(0) // TILES
+    tile = tl.program_id(0) % TILES
     decision_row = tl.program_id(1)
     row = request * DECISION_ROWS + decision_row
     kept_row = kept_ordinal_rows + row * KEEP_COUNT
@@ -64,10 +71,25 @@ def _pack_move_sources_kernel(
     dense_count = dense_end - dense_begin
     valid_len = tl.load(valid_seq_lens + request)
     selected = tl.load(selected_counts + request)
-    for move_start in tl.static_range(0, MOVE_CAPACITY, BLOCK):
-        move = move_start + tl.arange(0, BLOCK)
-        kept = tl.load(kept_row + move, mask=move < selected, other=0)
-        dense_source = tl.where(move < selected, kept, valid_len + move - selected)
+    if GRANULARITY:
+        prefix = tl.load(prefixes + request)
+        suffix = tl.minimum(selected, PROTECTED + (valid_len - PROTECTED) % GRANULARITY)
+        selected -= suffix
+        tail_start = valid_len - suffix
+    else:
+        tail_start = valid_len
+    for move_start in tl.static_range(0, BLOCK if GRANULARITY else MOVE_CAPACITY, BLOCK):
+        move = tile * BLOCK + move_start + tl.arange(0, BLOCK)
+        if GRANULARITY:
+            group = tl.load(kept_row + move // GRANULARITY, mask=move < selected, other=0)
+            in_range = (group >= 0) & (group < (tail_start - prefix) // GRANULARITY)
+            tl.device_assert((move >= selected) | in_range, "Invalid dense group ID")
+            kept = tl.where(
+                in_range, prefix + group * GRANULARITY + move % GRANULARITY, prefix + move
+            )
+        else:
+            kept = tl.load(kept_row + move, mask=move < selected, other=0)
+        dense_source = tl.where(move < selected, kept, tail_start + move - selected)
         if BROADCAST:
             # The one decision row per request feeds every KV head's packed row.
             for head in tl.static_range(0, NUM_KV_HEADS):
@@ -94,6 +116,7 @@ def _pack_move_sources_kernel(
 @dataclass
 class CompactionParams:
     decision_rows: int = 0
+    pack_tiles: int = 1
     pack_args: Tuple[object, ...] = ()
     pack_constexprs: Dict[str, object] = field(default_factory=dict)
     compact_args: List[Tuple[object, ...]] = field(default_factory=list)
@@ -149,6 +172,7 @@ def build_compaction_params(
     swa_destination_bases: Optional[torch.Tensor] = None,
     buffers: KVCCBuffers,
     cache_index: int,
+    protected_tokens: int = 0,
 ) -> CompactionParams:
     """Pre-bind one compacted cache's launch parameters; only :func:`compact` reads them."""
     layer_pools = layout.layer_pools
@@ -182,7 +206,14 @@ def build_compaction_params(
             f"{num_kv_heads} heads x {len(dense_layers)} dense layers"
         )
     dense_move_indices = buffers["move_sources", cache_index]
-    if dense_move_indices.shape[-1] != max_requests * (keep_count + protected_tail_capacity):
+    size = layout.granularity or 1
+    token_capacity = keep_count * size + size - 1 + protected_tokens
+    per_layer = len(dense_layers) > 1 and params.decision_rows == len(dense_layers) * num_kv_heads
+    axes = (len(dense_layers), num_kv_heads) if per_layer else (num_kv_heads,)
+    if dense_move_indices.shape != (
+        *axes,
+        max_requests * (token_capacity + protected_tail_capacity),
+    ):
         raise ValueError("Position rows do not match the reserved KV layout")
     pool_addresses = buffers["pool_addresses", cache_index]
     source_ids = buffers.get(("source_layers", cache_index))
@@ -190,7 +221,9 @@ def build_compaction_params(
     windows = tuple(layout.sliding_layers)
     if windows and (swa_move_offsets is None or swa_destination_bases is None):
         raise ValueError("Sliding layers need destination starts and move offsets")
-    move_capacity = max((keep_count, *windows)) + protected_tail_capacity
+    move_capacity = max((token_capacity, *windows)) + protected_tail_capacity
+    if layout.granularity:
+        params.pack_tiles = triton.cdiv(move_capacity, 256)
     params.pack_args = (
         kept_ordinals,
         source_lengths,
@@ -199,8 +232,11 @@ def build_compaction_params(
         swa_move_offsets,
         tuple(swa_move_indices),
         selected_counts,
+        dense_destination_bases,
     )
     params.pack_constexprs = dict(
+        GRANULARITY=layout.granularity or 0,
+        PROTECTED=protected_tokens,
         KEEP_COUNT=keep_count,
         DECISION_ROWS=params.decision_rows,
         MOVE_CAPACITY=move_capacity,
@@ -250,8 +286,8 @@ def compact(
     from the page-table view's row count and validates the companion tensors against it."""
     # One launch per (cache, pool group); each launch covers every layer in the group.
     for cache_params in params:
-        _pack_move_sources_kernel[(request_count, cache_params.decision_rows)](
-            *cache_params.pack_args, **cache_params.pack_constexprs
-        )
+        _pack_move_sources_kernel[
+            (request_count * cache_params.pack_tiles, cache_params.decision_rows)
+        ](*cache_params.pack_args, **cache_params.pack_constexprs)
         for args in cache_params.compact_args:
             torch.ops.trtllm.sparse_kv_cache_compact_layers(*args)

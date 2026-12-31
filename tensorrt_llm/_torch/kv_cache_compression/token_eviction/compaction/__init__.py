@@ -3,11 +3,13 @@
 
 """Move retained tokens and return unused capacity to the KV cache managers."""
 
+from .batch import GroupRange
 from .dense_kv import DenseKVCompaction, KVLayout, build_dense_kv_layout
 from .mla import MLAKVCompaction, MLALayout, build_mla_layout
 
 __all__ = [
     "DenseKVCompaction",
+    "GroupRange",
     "KVLayout",
     "MLAKVCompaction",
     "MLALayout",

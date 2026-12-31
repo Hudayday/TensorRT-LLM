@@ -559,3 +559,37 @@ def deepseek_v4_local_to_global_indices(
     if split_extra:
         return out, out_extra
     return out
+
+
+@triton.jit
+def _compressed_rope_positions(
+    positions, cu_query, cu_output, output, first_request, RATIO: tl.constexpr
+):
+    request = first_request + tl.program_id(0)
+    begin = tl.load(cu_output + request)
+    end = tl.load(cu_output + request + 1)
+    if end > begin:
+        first = tl.load(positions + tl.load(cu_query + request))
+        # Aligned eviction preserves the phase within both compressor windows.
+        origin = first - first % RATIO
+        for i in range(0, end - begin):
+            tl.store(output + begin + i, origin + i * RATIO)
+
+
+def set_decode_compressor_positions(
+    positions: torch.Tensor,
+    cu_query: torch.Tensor,
+    cu_output: dict[int, torch.Tensor],
+    output: dict[int, torch.Tensor],
+    num_contexts: int,
+    num_generations: int,
+) -> None:
+    """Write logical group starts for new summaries. Keep scatter offsets physical."""
+    if not num_generations:
+        return
+    for ratio, starts in cu_output.items():
+        if ratio == 1:
+            continue
+        _compressed_rope_positions[(num_generations,)](
+            positions, cu_query, starts, output[ratio], num_contexts, ratio, num_warps=1
+        )

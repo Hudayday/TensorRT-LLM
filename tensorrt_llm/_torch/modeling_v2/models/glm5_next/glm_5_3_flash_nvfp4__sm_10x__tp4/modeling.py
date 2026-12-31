@@ -155,6 +155,7 @@ def _runtime_model_config(model_config: ModelConfig) -> ModelConfig:
                     quant.__dict__.pop(name, None)
         model_config.quant_config = quant
     model_config.extra_attrs["glm_kpool_index_state_dim"] = IDX_ROW_VALUES
+    model_config.extra_attrs["glm_kpool_index_layout"] = "pool_keys_first"
     return model_config
 
 
@@ -417,7 +418,10 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         self.replay = torch.zeros(MAX_BATCH + 1, dtype=i32, device=dev)
         self.seq_tiles = torch.zeros(MAX_BATCH + 1, 2, dtype=i32, device=dev)
         self.iota = torch.arange(max(T, smax), dtype=i32, device=dev)
-        self.mtp_ids = torch.zeros(T, dtype=i32, device=dev)
+        if self.mtp_enabled:
+            self.mtp_ids = torch.zeros(T, dtype=i32, device=dev)
+        else:
+            self.cache_positions = torch.empty(T, dtype=i32, device=dev)
         self.mtp_src = torch.zeros(T, dtype=i32, device=dev)
         self.last_rows = torch.zeros(MAX_BATCH + 1, dtype=i32, device=dev)
         # a decode step's sequences: rows [4 b, 4 b + 4)
@@ -612,6 +616,11 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         assert ngen == 0 or Tg == ngen * dt, "generation rows carry equal token counts"
         mm = md.mamba_metadata
         assert isinstance(mm, Glm5NextMamba2Metadata), type(mm)
+        if ngen and md.kv_cache_manager.kv_compression_manages_history:
+            if self.mtp_enabled:
+                raise ValueError("GLM pool compaction does not support MTP")
+            # The NoPE step uses positions for both slot addressing and pool visibility.
+            pos = mm.compacted_positions(pos, md.kv_lens_cuda[nctx:B], Tc, self.cache_positions)
         pools = self._pools_of(md.kv_cache_manager)
         slots = mm.state_indices
         assert slots.dtype == torch.int32 and slots.is_contiguous()
@@ -848,6 +857,7 @@ class PrefillTarget:
             num_ctx_tokens=md.num_ctx_tokens,
             seq_lens=md.seq_lens,
             seq_lens_cuda=md.seq_lens_cuda,
+            kv_lens_cuda=md.kv_lens_cuda,
             cached_tokens=md.kv_cache_params.num_cached_tokens_per_seq,
             max_seq_len=md.max_seq_len,
             kv_cache_manager=md.kv_cache_manager,
@@ -936,6 +946,7 @@ class DecodeTarget:
             num_contexts=0,
             num_ctx_tokens=0,
             seq_lens_cuda=md.seq_lens_cuda,
+            kv_lens_cuda=md.kv_lens_cuda,
             max_seq_len=md.max_seq_len,
             kv_cache_manager=md.kv_cache_manager,
             state_indices=mm.state_indices,

@@ -125,6 +125,8 @@ class KimiK3MLAAttention(MLA):
     and gated output projection.
     """
 
+    uses_identity_rope = True
+
     def __init__(
         self,
         *,

@@ -21,6 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum, auto
+from operator import index as integer_index
 from typing import TYPE_CHECKING
 
 import torch
@@ -35,6 +36,32 @@ if TYPE_CHECKING:
     from ..manager import EvictionRequest
 
 
+def check_granularity(granularity: int | None, alignment: int = 1) -> None:
+    """An omitted granularity preserves the absolute token API on single-row layouts."""
+    if granularity is None and alignment == 1:
+        return
+    if (
+        type(granularity) is not int
+        or granularity <= 0
+        or granularity >= 2**31
+        or granularity % alignment
+    ):
+        raise ValueError(f"Eviction granularity must be a positive int32 multiple of {alignment}")
+
+
+@dataclass(frozen=True)
+class GroupRange:
+    """Full candidate groups in current physical KV order. IDs are relative to start."""
+
+    start: int
+    count: int
+    granularity: int
+
+    @property
+    def stop(self) -> int:
+        return self.start + self.count * self.granularity
+
+
 @dataclass
 class PageTable(ABC):
     """Snapshot the KVCM slot IDs before the next scheduler pass can change them."""
@@ -44,7 +71,12 @@ class PageTable(ABC):
     block_offsets: torch.Tensor
 
     @abstractmethod
-    def upload(self, batch: Sequence[EvictionRequest], stream: torch.cuda.Stream) -> None:
+    def upload(
+        self,
+        batch: Sequence[EvictionRequest],
+        destinations: Sequence[range],
+        stream: torch.cuda.Stream,
+    ) -> None:
         raise NotImplementedError
 
 
@@ -81,7 +113,10 @@ class CompactionBatch:
         target = managers[0]
         if not 0 < request_capacity <= target.max_batch_size:
             raise ValueError("Invalid number of requests per compaction round")
-        if not 0 < request_capacity * decision_rows * keep_count < 2**31:
+        if (
+            min(decision_rows, keep_count) <= 0
+            or request_capacity * decision_rows * keep_count >= 2**31
+        ):
             raise ValueError("Selected position rows must fit the positive int32 range")
         shape = (len(_MetadataRow) + 2 * len(windows), request_capacity + 1)
         buffers.reserve("move_metadata_device", shape)
@@ -110,7 +145,12 @@ class CompactionBatch:
         kept_positions: torch.Tensor,
         windows: tuple[int, ...],
         device: torch.device,
+        granularity: int | None = None,
+        protected_tokens: int = 0,
     ) -> None:
+        self.granularity = granularity
+        self.protected_tokens = protected_tokens
+        self._prepared = 0
         self.swa_windows = windows
         request_capacity = buffers["move_metadata_device"].shape[1] - 1
         if kept_positions.ndim != 2 or kept_positions.device != device:
@@ -135,13 +175,67 @@ class CompactionBatch:
         self.last_use = torch.cuda.Event()
         self.host_copy_done = host_completion_event("fence")
 
+    def groups(self, item: EvictionRequest) -> GroupRange:
+        """Protect partial boundary groups, committed history and the required recent window."""
+        size = self.granularity
+        if size is None:
+            raise ValueError("Declare granularity when building a grouped layout")
+        if item.request.py_num_compressed_tokens % size:
+            raise ValueError("Past eviction does not preserve the group alignment")
+        first = max(item.request.py_prompt_len, item.target_cache.history_length)
+        if item.draft_cache is not None:
+            first = max(first, item.draft_cache.history_length)
+        start = (first + size - 1) // size * size
+        stop = (item.source_length - self.protected_tokens) // size * size
+        if stop <= start:
+            return GroupRange(item.source_length, 0, size)
+        return GroupRange(start, (stop - start) // size, size)
+
+    def prepare_groups(
+        self,
+        batch: Sequence[EvictionRequest],
+        stream: torch.cuda.Stream,
+        keep_counts: Sequence[int],
+    ) -> list[range]:
+        """Prepare relative group IDs. Return token destinations for commit_eviction.
+
+        Supply one host count per request. All decision rows of the request keep
+        that count. The mover appends protected rows after the selected groups.
+        """
+        self._prepared = 0
+        destinations = []
+        for item, count in zip(batch, keep_counts, strict=True):
+            groups = self.groups(item)
+            if isinstance(count, (bool, torch.Tensor)):
+                raise ValueError("Group counts must be host integers")
+            count = integer_index(count)
+            if not 0 <= count <= min(groups.count, self.position_capacity):
+                raise ValueError(f"Invalid keep count {count} for {groups.count} eligible groups")
+            dropped = (groups.count - count) * groups.granularity
+            destinations.append(range(groups.start, item.source_length - dropped))
+        self._stage(batch, stream, destinations)
+        return destinations
+
     def prepare_inputs(
         self,
         batch: Sequence[EvictionRequest],
         stream: torch.cuda.Stream,
         destinations: Sequence[range],
     ) -> None:
+        """Prepare absolute token positions for an ungrouped layout."""
+        self._prepared = 0
+        if self.granularity is not None:
+            raise ValueError("Use prepare_groups with relative group IDs on grouped layouts")
+        self._stage(batch, stream, destinations)
+
+    def _stage(
+        self,
+        batch: Sequence[EvictionRequest],
+        stream: torch.cuda.Stream,
+        destinations: Sequence[range],
+    ) -> None:
         """Stage one [prefix, retained length) interval per request, excluding reservations."""
+        self._prepared = 0
         if not batch and not destinations:
             return
         if len(batch) > self.max_requests_per_round:
@@ -161,13 +255,15 @@ class CompactionBatch:
         ids = []
         selected_total = tail_total = draft_tail_total = 0
         for i, (item, destination) in enumerate(zip(batch, destinations, strict=True)):
+            if (item.draft_cache is not None) != (len(self.page_tables) == 2):
+                raise ValueError("Draft reservation does not match the bound caches")
             start, end = destination.start, destination.stop
             count = end - start
             if destination.step != 1 or not 0 <= start <= end <= item.source_length:
                 raise ValueError(
                     f"Invalid KV destination {destination} for source length {item.source_length}"
                 )
-            if count > self.position_capacity:
+            if self.granularity is None and count > self.position_capacity:
                 raise ValueError(f"Selection of {count} exceeds row width {self.position_capacity}")
             # The first write, including any moved tail, must follow committed history.
             history = item.target_cache.history_length
@@ -182,9 +278,13 @@ class CompactionBatch:
             tail_total += item.target_tail_length
             dense_offsets[i + 1] = selected_total + tail_total
             for group, window in enumerate(self.swa_windows):
+                if self.granularity and end == item.source_length:
+                    swa_offsets[group, i + 1] = swa_offsets[group, i]
+                    swa_starts[group, i] = 0
+                    continue
                 if end - window < history:
                     raise ValueError("Sliding window would overwrite committed history")
-                swa_offsets[group, i + 1] = (i + 1) * window + tail_total
+                swa_offsets[group, i + 1] = swa_offsets[group, i] + window + item.target_tail_length
                 swa_starts[group, i] = end - window
             if item.draft_cache is not None:
                 draft_tail_total += item.draft_tail_length
@@ -207,7 +307,7 @@ class CompactionBatch:
                     ids,
                     table.block_offsets.shape[-1],
                 )
-                table.upload(batch, stream)
+                table.upload(batch, destinations, stream)
             CUASSERT(
                 cudart.cudaMemcpyAsync(
                     self.metadata_device.data_ptr(),
@@ -219,3 +319,9 @@ class CompactionBatch:
             )
         finally:
             self.host_copy_done.record(stream)
+        self._prepared = n
+
+    def _consume_batch(self, request_count: int) -> None:
+        if request_count != self._prepared:
+            raise ValueError("Compaction requires the prepared request count")
+        self._prepared = 0

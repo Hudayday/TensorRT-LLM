@@ -1559,9 +1559,18 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         prompt_len = max(0, request.prompt_len)
         max_new_tokens = max(0, request.max_new_tokens)
         total_tokens = prompt_len + max_new_tokens + self.num_extra_kv_tokens
-        return self._get_cache_bytes_for_tokens(total_tokens, context=False)
+        return self._get_cache_bytes_for_tokens(
+            total_tokens, context=False, prompt_tokens=prompt_len
+        )
 
-    def _get_cache_bytes_for_tokens(self, total_tokens: int, *, context: bool) -> int:
+    def _get_cache_bytes_for_tokens(
+        self, total_tokens: int, *, context: bool, prompt_tokens: int = 0
+    ) -> int:
+        headroom = self._get_window_page_headroom()
+        if not context and getattr(self, "kv_compression_manages_history", False):
+            # Until the next move the sliding pools also hold the uncommitted
+            # suffix. A policy need not evict before the request finishes.
+            headroom = max(1, total_tokens - prompt_tokens)
         has_fp8_kv_cache = self.dtype == DataType.FP8
         compress_ratios = [self._compress_ratios[layer] for layer in self.pp_layers]
         non_sliding_attn_size_per_token = _estimate_non_sliding_attn_size_per_token(
@@ -1586,7 +1595,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             scratch=self.enable_swa_scratch_reuse,
             indexer_k_dtype=self._indexer_k_dtype,
             use_fp8_ds_mla=self.use_fp8_ds_mla,
-            generation_capacity_headroom=self._get_window_page_headroom(),
+            generation_capacity_headroom=headroom,
         )
         return int(
             total_tokens * (non_sliding_attn_size_per_token + swa_size_per_token)

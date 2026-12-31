@@ -397,6 +397,9 @@ def _run_mla_chunked_prefill_partitions(
 
 
 class MLA(nn.Module):
+    # NoPE layers that install an identity table can rotate at any physical slot.
+    uses_identity_rope = False
+
     def __init__(
         self,
         *,
@@ -2008,8 +2011,10 @@ class MLA(nn.Module):
             rope_kwargs: dict[str, bool | torch.Tensor] = (
                 {"fuse_fp4_q_quant": True} if fuse_fp4_q_quant else {}
             )
-            if not self.apply_rotary_emb and getattr(
-                attn_metadata.kv_cache_manager, "kv_compression_manages_history", False
+            if (
+                not self.apply_rotary_emb
+                and not self.uses_identity_rope
+                and getattr(attn_metadata.kv_cache_manager, "kv_compression_manages_history", False)
             ):
                 # A dense batch includes context IDs. DSA passes only the generation suffix.
                 if position_ids is None or position_ids.shape[-1] < num_tokens:

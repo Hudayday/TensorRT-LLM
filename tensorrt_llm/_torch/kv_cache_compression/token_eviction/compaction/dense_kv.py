@@ -33,7 +33,7 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
 from ....pyexecutor.config_utils import get_layer_attention_window
 from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
 from ...buffers import KVCCBuffers
-from .batch import CompactionBatch, PageTable
+from .batch import CompactionBatch, PageTable, check_granularity
 from .dense_kv_kernels import build_compaction_params, compact, reserve_move_buffers
 
 if TYPE_CHECKING:
@@ -50,6 +50,11 @@ class KVLayout:
     dense_layers: tuple[int, ...]
     sliding_layers: dict[int, tuple[int, ...]] = field(default_factory=dict)
     global_layer_ids: tuple[int, ...] = ()
+    granularity: int | None = None
+
+    @property
+    def protected_tokens(self) -> int:
+        return max(self.sliding_layers, default=0) if self.granularity else 0
 
     @cached_property
     def move_groups(self) -> tuple[tuple[int | None, tuple[int, ...]], ...]:
@@ -69,8 +74,10 @@ def build_dense_kv_layout(
     model_config: object | None = None,
     attention_windows: Mapping[int, int | None] | None = None,
     writers: Mapping[int, str | None] | None = None,
+    granularity: int | None = None,
 ) -> KVLayout:
     """Map the global model configuration to local cache pools and attention layers."""
+    check_granularity(granularity)
     if manager.kv_factor != 2:
         from ..manager import kv_layout_kind
 
@@ -144,6 +151,7 @@ def build_dense_kv_layout(
         tuple(dense),
         {w: tuple(ids) for w, ids in sliding.items()},
         tuple(layers),
+        granularity,
     )
 
 
@@ -156,7 +164,12 @@ class _DensePageTable(PageTable):
     index_scales: torch.Tensor
     kv_offset: torch.Tensor
 
-    def upload(self, batch: Sequence[EvictionRequest], stream: torch.cuda.Stream) -> None:
+    def upload(
+        self,
+        batch: Sequence[EvictionRequest],
+        destinations: Sequence[range],
+        stream: torch.cuda.Stream,
+    ) -> None:
         n = len(batch)
         if self.base_rows is not self.host_rows:
             copy_base_page_rows_to_device(self.host_rows, self.base_rows, n, stream.cuda_stream)
@@ -181,11 +194,16 @@ class DenseKVCompaction(CompactionBatch):
         decision_rows: int,
         request_capacity: int,
     ) -> None:
+        granularity = caches[0][1].granularity
+        if any(layout.granularity != granularity for _, layout in caches):
+            raise ValueError("Target and draft must use the same eviction granularity")
+        size = granularity or 1
+        token_capacity = keep_count * size + size - 1 + caches[0][1].protected_tokens
         shapes = CompactionBatch.reserve_batch(
             buffers,
             [cache for cache, _ in caches],
             tuple(caches[0][1].sliding_layers),
-            keep_count,
+            token_capacity,
             decision_rows,
             request_capacity,
         )
@@ -203,7 +221,7 @@ class DenseKVCompaction(CompactionBatch):
                 buffers,
                 local,
                 request_capacity,
-                keep_count,
+                token_capacity,
                 decision_rows,
                 protected_tail_capacity,
                 index,
@@ -222,6 +240,8 @@ class DenseKVCompaction(CompactionBatch):
             kept_positions,
             tuple(self.layout.sliding_layers),
             self.layout.layer_pools[0].device,
+            self.layout.granularity,
+            self.layout.protected_tokens,
         )
 
         params = []
@@ -256,6 +276,7 @@ class DenseKVCompaction(CompactionBatch):
                     dense_destination_bases=self.prefix_lengths,
                     dense_move_offsets=self.move_offsets[index],
                     protected_tail_capacity=cache._generation_kv_capacity_headroom,
+                    protected_tokens=self.protected_tokens,
                     swa_move_offsets=self.swa_offsets if cache is target else None,
                     swa_destination_bases=self.swa_starts if cache is target else None,
                 )
@@ -265,4 +286,7 @@ class DenseKVCompaction(CompactionBatch):
 
     def compact(self, request_count: int) -> None:
         """Apply the same retained positions to the target and any independent draft cache."""
-        compact(self._params, request_count)
+        if self.granularity is not None:
+            self._consume_batch(request_count)
+        if request_count:
+            compact(self._params, request_count)

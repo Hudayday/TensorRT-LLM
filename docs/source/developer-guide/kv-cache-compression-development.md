@@ -251,38 +251,75 @@ KVCC checks the worker’s actual role before callback registration. Connectors 
 only appended pages cannot safely follow shrinking and regrowth. This release excludes
 Mooncake Store with methods that shorten KV, including capacity-only roles.
 
-### MLA decode compaction
+### Decode compaction by group
 
-A token eviction policy can declare `kv_layouts=("mla", "sparse_mla")`.
-Use `build_mla_layout(cache)` for each local KVCM and `MLAKVCompaction` for both layouts.
-This is a movement primitive. TriAttention still requires its dense scorer.
+A policy can select complete groups of contiguous tokens. The group size is independent of the eviction interval and KV page size.
+The policy owns scoring, selection, and communication. The mover owns the translation to physical rows.
+TriAttention retains its dense scorer and absolute positions.
 
-* At bind time, pass `[(target, build_mla_layout(target))]` to `MLAKVCompaction.reserve` with `decision_rows=1`.
-  Reserve a contiguous device int32 matrix of shape `[request_capacity, keep_count]` for the policy.
-  Allocate the buffers once. Construct the mover with the buffers, cache list and position matrix.
-* In the generation callback, collect confirmed ranges and protect next-step reservations.
-  Call `prepare_inputs` with a destination interval for each request.
-  Its start must preserve the prompt and committed history.
-  Fill each row with strictly increasing **physical token positions** in the current cache, starting at or after the interval start.
-  Supply exactly as many positions as the interval length. Exclude the protected tail.
-* Call `compact(len(batch))` on the same stream.
-  Use `use_buffers(mover.last_use, consumer=target._stream)` around preparation, selection and movement.
-  Order all cache consumers after the move before calling `commit_eviction`.
-  Release the mover after its last use, before unbinding the caches.
+Declare the layouts in `EvictionCapabilities.kv_layouts`. Pass `granularity` once when building each layout.
+Specify a positive multiple of the storage alignment. An explicit `granularity=1` selects relative token IDs.
+Omit the keyword only for the existing absolute-token interface with `prepare_inputs`.
 
-All local layers use the same positions. Ranks sharing a request must agree on them.
-A separate MLA draft requires explicit policy support and the same confirmed token ordering.
-Append its own cache and layout to the list. Its slot mapping and tail length remain independent.
+| Layout | Builder and mover | Alignment in tokens | Moved records |
+|---|---|---:|---|
+| `dense_kv` | `build_dense_kv_layout`, `DenseKVCompaction` | 1 | Paired K/V. Sliding layers retain their latest window. |
+| `mla`, `sparse_mla` | `build_mla_layout`, `MLAKVCompaction` | 1 | Latents, block scales, and each DSA owner's index codes and scales |
+| `glm_kpool` | `build_mla_layout`, `MLAKVCompaction` | 4 | GLM-5.3-Flash latents, keys, gates and pooled keys |
+| `deepseek_v4` | `build_mla_layout`, `MLAKVCompaction` | 128 | DeepSeek-V4 CSA and index rows, HCA rows, and the live tails of sliding and compressor state |
 
-Each latent row moves with its stored RoPE bytes and any separate block scales.
-DSA indexer owners also move their packed codes and page-end scale words. Shared layers have no index page to copy.
-The snapshot holds raw KVCM slot IDs. Each field uses its own physical stride.
-The next decode appends at the shortened KV length and uses the original logical position for RoPE.
+Bind the mover with the policy's fixed buffers. This example uses one shared position row per request.
+Use the same calls for paired K/V with the dense builder and mover.
 
-Use single-beam, device-resident caches with a full sequence per rank.
-Context sharding, sliding windows, recurrent state, sparse offload and mixed precision tiers need different handling.
-Custom attention implementations must preserve logical positions independently of the write slot.
-Verify the selected backend before declaring support for a deployment.
+```python
+layout = build_mla_layout(target, granularity=4)
+caches = [(target, layout)]
+buffers = self.kvcc_buffers
+buffers.reserve("kept_groups", (capacity, max_keep), torch.int32)
+MLAKVCompaction.reserve(buffers, caches, max_keep, 1, capacity)
+buffers.allocate(target._stream.device)
+self.ids = buffers["kept_groups"]
+self.mover = MLAKVCompaction(buffers, caches, self.ids)
+```
+
+Collect confirmed requests, accounting for the next batch's reservations. For each round, obtain the candidate ranges and select groups.
+
+```python
+ranges = [self.mover.groups(item) for item in batch]
+counts = [min(group.count, self.keep_budget) for group in ranges]
+with use_buffers(self.mover.last_use, consumer=target._stream) as stream:
+    destinations = self.mover.prepare_groups(batch, stream, keep_counts=counts)
+    self.select_groups(batch, ranges, counts, out=self.ids)
+    self.mover.compact(len(batch))
+self.commit_eviction(batch, destinations)
+```
+
+`select_groups` is policy code. Fill the first `counts[i]` entries of each device row with strictly increasing, unique IDs in `[0, ranges[i].count)`.
+Each ID `j` starts at physical token `ranges[i].start + j * ranges[i].granularity`.
+The first retained group goes to `start`. Other retained groups follow it in order.
+IDs refer to the **current** cache. Apply the same selection to any persistent per-token policy state.
+The policy supplies host counts. KVCC checks counts and shapes without copying the selection back to the host.
+The in-place copy trusts the policy to order IDs and exclude duplicates. Do not pass score-ordered Top-K output directly.
+
+The grid starts at token zero. KVCC protects the prompt, committed history, layout-specific recent window, partial boundary groups and in-flight reservations.
+With a five-token prompt, 23 confirmed rows and groups of four, the candidates start at 8, 12 and 16.
+IDs `[0, 2]` retain tokens 0–11 and 16–22. The confirmed length becomes 19.
+Each cache keeps its own reservations after those rows. A shared decision requires identical group ordering across participating ranks and caches.
+Use the same granularity for a separate draft and synchronize its consumer before committing.
+Use a single beam and device-resident, unsharded pages. Release buffer views after their last use.
+
+GLM-5.3-Flash uses incomplete pool members directly until a fourth member completes the group.
+Both token-row and page-header pool keys move with intact groups.
+Kimi K3 and K3.1 can move ordinary BF16 or FP8 latent pages, including supported DSA indexes.
+Recurrent and convolution state stay in their original slots. Hybrid replay, separate drafts and the FP4 V-scale ring need separate handling.
+
+DeepSeek-V4 emits a CSA row every four tokens and an HCA row every 128 tokens.
+One aligned decision thus covers 32 CSA rows per CSA layer and one HCA row per HCA layer.
+Partial groups live in the compressor state and SWA. The mover preserves the latest 128 tokens and the CSA overlap.
+The next append uses physical lengths for storage and logical positions for rotary embeddings.
+Use ordinary on-device pages without speculative rewind, footer scales, or mixed precision tiers.
+Size the sliding pools for the peak uncommitted decode suffix while KVCC holds history at the prompt.
+Dropping 128 tokens need not free a 256-token page. V4.1 CSA2 has a different storage contract.
 
 ## Storage-bound methods
 

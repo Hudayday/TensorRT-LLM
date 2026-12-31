@@ -19,11 +19,16 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._utils import prefer_pinned
 
 from .cache_manager import Glm5NextCacheManager
 
 _GLM_STAGING_RING_SIZE = 3
+
+
+class _CopySite(device_copy.CopySiteEnum):
+    CONTEXT_POSITIONS = ("glm_kpool.context_positions", device_copy.Direction.D2D)
 
 
 class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
@@ -36,6 +41,26 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         self.glm_cached_lens_host: list[int] = []
         self.glm_ctx_cu_seqlens: list[int] = [0]
         self._glm_staged_num_blocks: list[int] | None = None
+
+    @staticmethod
+    def compacted_positions(
+        logical: torch.Tensor,
+        generation_kv_lens: torch.Tensor,
+        num_ctx_tokens: int,
+        workspace: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the packed int32 cache positions for a step with one token per decode row."""
+        if logical.numel() - num_ctx_tokens != generation_kv_lens.numel():
+            raise ValueError("GLM compaction needs one token per generation request")
+        positions = workspace[: logical.numel()]
+        # Prefill keeps every token. Live decode lengths include the new token
+        # and reflect both eviction and overlap corrections at graph replay.
+        if num_ctx_tokens:
+            device_copy.copy(
+                _CopySite.CONTEXT_POSITIONS, positions[:num_ctx_tokens], logical[:num_ctx_tokens]
+            )
+        torch.sub(generation_kv_lens, 1, out=positions[num_ctx_tokens:])
+        return positions
 
     def _glm_ensure_tables(self, width: int) -> None:
         width = max(1, int(width))

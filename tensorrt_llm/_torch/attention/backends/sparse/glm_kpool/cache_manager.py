@@ -122,9 +122,19 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
             model: Built model, used to resolve KDA speculative options when
                 ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
         """
+        # The kernels own the pool-key placement. Row width alone cannot
+        # distinguish the two formats when a page includes padding.
+        self.kpool_index_layout = None
+        self.index_kpool = 0
+        self.index_head_dim = 0
         if model_config is not None:
-            # The sparse MLA layers keep one head of the latent and RoPE widths.
             text_config = unwrap_glm5_next_text_config(model_config.pretrained_config)
+            self.kpool_index_layout = model_config.extra_attrs.get(
+                "glm_kpool_index_layout", "token_rows"
+            )
+            self.index_kpool = int(getattr(text_config, "index_kpool", 0) or 0)
+            self.index_head_dim = int(getattr(text_config, "index_head_dim", 0) or 0)
+            # The sparse MLA layers keep one head of the latent and RoPE widths.
             pool_args["kv_cache_type"] = CacheTypeCpp.SELFKONLY
             pool_args["num_kv_heads"] = 1
             pool_args["head_dim"] = int(text_config.kv_lora_rank) + int(

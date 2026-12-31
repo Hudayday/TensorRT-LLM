@@ -30,6 +30,7 @@ from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..params import SparseBackendForwardArgs
 from .flash_mla import DeepSeekV4FlashMLA
+from .kernels import set_decode_compressor_positions
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.mla import MLA
@@ -422,12 +423,24 @@ def supports_dsv4_epilogue_fusion(self: MLA) -> bool:
     return not self.inverse_rotary_emb.is_neox
 
 
+def _needs_logical_positions(metadata: AttentionMetadata) -> bool:
+    """Compacted requests append at a different position from the rotary embedding."""
+    return bool(
+        metadata.num_generations
+        and getattr(
+            getattr(metadata, "kv_cache_manager", None), "kv_compression_manages_history", False
+        )
+    )
+
+
 def prepare_sparse_attn_outputs(
     self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata
 ) -> list[torch.Tensor]:
     if (
-        attn_metadata.num_contexts or attn_metadata.num_generations
-    ) and supports_dsv4_epilogue_fusion(self):
+        (attn_metadata.num_contexts or attn_metadata.num_generations)
+        and not _needs_logical_positions(attn_metadata)
+        and supports_dsv4_epilogue_fusion(self)
+    ):
         # 3D marks the fused epilogue (see forward_sparse_attn); the op writes the
         # projected hidden states, so the buffer is exactly hidden_size wide.
         return [
@@ -1058,6 +1071,11 @@ def forward_generation_sparse_attn(
     # fp8_ds_mla (FlashInfer sparse MLA) owns RoPE itself; both halves already done
     # elsewhere -> nothing left to launch at all.
     if self.kv_cache_dtype != "fp8_ds_mla" and not (_q_rope_done and _kv_hoisted):
+        position_args = {}
+        if _needs_logical_positions(attn_metadata):
+            if position_ids is None:
+                raise ValueError("DeepSeek-V4 compaction requires logical decode positions")
+            position_args["rope_positions"] = position_ids.reshape(-1)
         self.mqa.mla_rope_generation(
             q,
             q_pe,
@@ -1078,6 +1096,7 @@ def forward_generation_sparse_attn(
             # quantize rows (1024 of 1161 at head_num 128) from the grid.
             quant_scale_qkv=quant_scale_qkv,
             q_rope_applied=fused_q_rope_applied,
+            **position_args,
             kv_only=_q_rope_done and not _kv_hoisted,
             precomputed_cu_seqlens=precomputed_cu_seqlens,
             # `_deepseek_v4_local_to_global_kernel` emits the tile counter and bmm
@@ -1269,6 +1288,21 @@ def forward_sparse_attn(
     if position_ids is not None:
         position_ids = position_ids[..., :num_tokens]
 
+    # The metadata holds physical positions for SWA, page lookup and writes.
+    # Correct the shared RoPE IDs once, before either compressor stream starts.
+    compacted = _needs_logical_positions(attn_metadata)
+    if compacted and self.layer_idx == attn_metadata.kv_cache_manager.pp_layers[0]:
+        if position_ids is None or position_ids.numel() != num_tokens:
+            raise ValueError("DeepSeek-V4 compaction needs one logical position per token")
+        set_decode_compressor_positions(
+            position_ids.reshape(-1).contiguous(),
+            attn_metadata.cu_seq_lens_cuda,
+            attn_metadata.cu_new_comp_kv_cuda,
+            attn_metadata.compressed_position_ids_cuda,
+            num_contexts,
+            num_generations,
+        )
+
     # TRTLLM_MLA_EXTRA_OVERLAP overlaps the compressor and ratio-4 indexer with
     # Q projection on dedicated streams.
     _v4_extra_overlap = (
@@ -1324,8 +1358,11 @@ def forward_sparse_attn(
     # Fused kv-norm: the KV kernels apply kv_a_layernorm themselves, so skip the
     # standalone RMSNorm and the concat and hand them the RAW latent. Resolved here,
     # ahead of the Q branch, because the KV decision is made first.
-    self._fused_q_rope_cos_sin, self._fused_q_rope_specs_cached = _fused_q_rope_specs(
-        self, attn_metadata, num_contexts, num_generations
+    # The fused norm and RoPE path derives positions from physical KV lengths.
+    self._fused_q_rope_cos_sin, self._fused_q_rope_specs_cached = (
+        (None, [])
+        if compacted
+        else _fused_q_rope_specs(self, attn_metadata, num_contexts, num_generations)
     )
     self._fused_kv_norm_active = _is_fused_prologue_active(
         self,
