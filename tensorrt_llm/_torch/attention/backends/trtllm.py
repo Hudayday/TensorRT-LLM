@@ -5787,6 +5787,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         fuse_fp4_q_quant: bool = False,
         q_rope_applied: bool = False,
         latent_write_target: Optional[MlaLatentWriteTarget] = None,
+        rope_positions: Optional[torch.Tensor] = None,
     ) -> None:
         """
             fused_q (torch.Tensor): The tensor to store the fused q, with shape (num_tokens, num_heads, kv_lora_rank + qk_rope_head_dim) on GPU.
@@ -5798,7 +5799,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             mla_bmm1_scale (torch.Tensor): The tensor to store the mla_bmm1_scale, with shape (2) on GPU.
             mla_bmm2_scale (torch.Tensor): The tensor to store the mla_bmm2_scale, with shape (1) on GPU.
             quant_q_buffer (torch.Tensor): The tensor to store the quant_q_buffer, with shape (tokens, num_heads, kv_lora_rank + qk_rope_head_dim) on GPU.
-            helix_position_offsets (torch.Tensor): The tensor to store the helix position offsets, with shape (num_tokens) on GPU.
+            rope_positions (torch.Tensor): Logical positions of the generation tokens, shape [num_tokens], independent of their KV slots.
             out_scale (torch.Tensor): The tensor to store the out_scale, with shape (1) on GPU.
             kv_norm_weight (torch.Tensor): kv_a_layernorm weight, spanning kv_lora_rank + qk_rope_head_dim. Non-None folds the RMSNorm into the KV kernel, which then reads `latent_cache` RAW, so the caller must NOT have normalized it.
             kv_norm_eps (float): Epsilon for that folded RMSNorm. Ignored when kv_norm_weight is None.
@@ -5837,9 +5838,18 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         assert cu_kv_seqlens is not None
         assert fmha_scheduler_counter is not None
 
-        helix_tensor_params = [
-            metadata.helix_position_offsets, metadata.helix_is_inactive_rank
-        ]
+        # The native op can rotate at explicit positions while appending at
+        # physical KV lengths. Helix already supplies its own global positions.
+        if rope_positions is not None:
+            if (rope_positions.shape != (latent_cache.shape[0], )
+                    or rope_positions.device != latent_cache.device
+                    or metadata.helix_position_offsets is not None
+                    or kv_norm_weight is not None):
+                raise ValueError("Invalid explicit MLA decode positions")
+            rope_positions = rope_positions.to(torch.int32).contiguous()
+        else:
+            rope_positions = metadata.helix_position_offsets
+        helix_tensor_params = [rope_positions, metadata.helix_is_inactive_rank]
         if latent_write_target is not None:
             if metadata._helix_spec_tokens_valid or kv_norm_weight is not None:
                 raise NotImplementedError(

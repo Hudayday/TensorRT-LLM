@@ -2005,7 +2005,16 @@ class MLA(nn.Module):
             )
 
             fuse_fp4_q_quant = fp4_mla
-            fp4_rope_kwargs = {"fuse_fp4_q_quant": True} if fuse_fp4_q_quant else {}
+            rope_kwargs: dict[str, bool | torch.Tensor] = (
+                {"fuse_fp4_q_quant": True} if fuse_fp4_q_quant else {}
+            )
+            if not self.apply_rotary_emb and getattr(
+                attn_metadata.kv_cache_manager, "kv_compression_manages_history", False
+            ):
+                # A dense batch includes context IDs. DSA passes only the generation suffix.
+                if position_ids is None or position_ids.shape[-1] < num_tokens:
+                    raise ValueError("Compacted MLA needs logical positions for each decode token")
+                rope_kwargs["rope_positions"] = position_ids[..., -num_tokens:].reshape(-1)
 
             def _mla_gen_rope():
                 if self.apply_rotary_emb:
@@ -2037,7 +2046,7 @@ class MLA(nn.Module):
                             mla_bmm1_scale,
                             mla_bmm2_scale,
                             quant_q_buffer,
-                            **fp4_rope_kwargs,
+                            **rope_kwargs,
                         )
                         if getattr(attn_metadata, "has_mixed_precision_high_rows", False):
                             # The fused kernel wrote the NVFP4 pool; also write the

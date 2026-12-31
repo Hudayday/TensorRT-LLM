@@ -1594,6 +1594,7 @@ class DSAVanillaAttention(VanillaAttention):
         kv_only: bool = False,
         kv_done_elsewhere: bool = False,
         quant_scale_qkv: Optional[torch.Tensor] = None,
+        rope_positions: Optional[torch.Tensor] = None,
     ) -> None:
         """Torch version of the fused generation RoPE and cache-append kernel.
 
@@ -1640,7 +1641,11 @@ class DSAVanillaAttention(VanillaAttention):
                 )
 
         seq_start, seq_end, seq_lens, past_lens = _phase_lens(metadata, is_generation=True)
-        positions = _token_positions(seq_lens, past_lens, latent_cache.device)
+        positions = (
+            _token_positions(seq_lens, past_lens, latent_cache.device)
+            if rope_positions is None
+            else rope_positions
+        )
         self._apply_mla_rope(
             fused_q,
             q_pe,

@@ -142,8 +142,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
             if layout not in self.capabilities.kv_layouts:
                 raise NotImplementedError(f"Unsupported {role} KV layout: {layout}")
             # The request page snapshot gathers only beam zero.
-            if layout == "dense_kv" and cache.max_beam_width > 1:
-                raise ValueError(f"Dense {role} KV compaction requires max_beam_width=1")
+            if cache.max_beam_width > 1:
+                raise ValueError(f"{role} KV compaction requires max_beam_width=1")
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._unreclaimed_slots = {} if kv_cache_manager.max_total_draft_tokens else None
 

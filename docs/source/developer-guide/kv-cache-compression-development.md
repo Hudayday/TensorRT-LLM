@@ -234,7 +234,7 @@ Participants must process the same requests and enter collectives in the same or
 A method that shortens KV based on local observations must agree on those decisions
 across ranks that share the request. Independent attention-DP workers can handle different requests.
 
-Dense compaction sizes each page-table snapshot from its target or draft KVCM.
+Compaction sizes each page-table snapshot from its target or draft KVCM.
 Use the snapshot's strides to locate a request in each pool. A scoring round can be smaller than the table.
 
 After KV writes, call `collect_eviction_requests` with next-step reservations.
@@ -246,10 +246,43 @@ TriAttention requires head-major dense KV and rejects the Vanilla backend on bot
 It selects page shards for each active request count using the local layer count, KV heads and GPU SM count.
 Scoring and normalization use the same shard count, including for a single request in TP union.
 It preserves sliding windows. PP needs per-layer decisions.
-Replicated KV heads require union scoring. MLA compaction is unimplemented.
+Replicated KV heads require union scoring.
 KVCC checks the worker’s actual role before callback registration. Connectors that track
 only appended pages cannot safely follow shrinking and regrowth. This release excludes
 Mooncake Store with methods that shorten KV, including capacity-only roles.
+
+### MLA decode compaction
+
+A token eviction policy can declare `kv_layouts=("mla", "sparse_mla")`.
+Use `build_mla_layout(cache)` for each local KVCM and `MLAKVCompaction` for both layouts.
+This is a movement primitive. TriAttention still requires its dense scorer.
+
+* At bind time, pass `[(target, build_mla_layout(target))]` to `MLAKVCompaction.reserve` with `decision_rows=1`.
+  Reserve a contiguous device int32 matrix of shape `[request_capacity, keep_count]` for the policy.
+  Allocate the buffers once. Construct the mover with the buffers, cache list and position matrix.
+* In the generation callback, collect confirmed ranges and protect next-step reservations.
+  Call `prepare_inputs` with a destination interval for each request.
+  Its start must preserve the prompt and committed history.
+  Fill each row with strictly increasing **physical token positions** in the current cache, starting at or after the interval start.
+  Supply exactly as many positions as the interval length. Exclude the protected tail.
+* Call `compact(len(batch))` on the same stream.
+  Use `use_buffers(mover.last_use, consumer=target._stream)` around preparation, selection and movement.
+  Order all cache consumers after the move before calling `commit_eviction`.
+  Release the mover after its last use, before unbinding the caches.
+
+All local layers use the same positions. Ranks sharing a request must agree on them.
+A separate MLA draft requires explicit policy support and the same confirmed token ordering.
+Append its own cache and layout to the list. Its slot mapping and tail length remain independent.
+
+Each latent row moves with its stored RoPE bytes and any separate block scales.
+DSA indexer owners also move their packed codes and page-end scale words. Shared layers have no index page to copy.
+The snapshot holds raw KVCM slot IDs. Each field uses its own physical stride.
+The next decode appends at the shortened KV length and uses the original logical position for RoPE.
+
+Use single-beam, device-resident caches with a full sequence per rank.
+Context sharding, sliding windows, recurrent state, sparse offload and mixed precision tiers need different handling.
+Custom attention implementations must preserve logical positions independently of the write slot.
+Verify the selected backend before declaring support for a deployment.
 
 ## Storage-bound methods
 
